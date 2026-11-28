@@ -342,6 +342,25 @@ class UiPreferenceTests(unittest.TestCase):
         )
 
 
+    def test_automatic_updates_default_to_enabled_and_persist_explicit_opt_out(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=True)', source)
+        self.assertIn('data.get("auto_install_updates_opt_out") is not True', source)
+        self.assertIn('"auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get())', source)
+        self.assertIn('self._try_install_pending_exe_update()', source)
+
+    def test_release_contains_full_exe_updater_and_image_bundle(self):
+        from pathlib import Path
+        root = Path(app.__file__).resolve().parent
+        package_script = (root / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
+        workflow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("'scripts/auto_update_exe.ps1'", package_script)
+        self.assertIn("WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Windows_x64.exe", workflow)
+        self.assertTrue((root / "scripts" / "auto_update_exe.ps1").is_file())
+        for index in range(1, 11):
+            self.assertTrue((root / "assets" / "ui_bundle_parts" / f"{index:02d}.b64").is_file())
+
 if __name__ == "__main__":
     unittest.main()
 
