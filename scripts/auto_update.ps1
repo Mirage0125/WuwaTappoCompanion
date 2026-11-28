@@ -83,10 +83,12 @@ try {
     $versionFile = Join-Path $stage 'VERSION.txt'
     $newEntry = Join-Path $stage 'wuwa_tappo_companion.py'
     $newCdp = Join-Path $stage 'tappo_cdp.py'
+    $newLocalization = Join-Path $stage 'localization.py'
     $newUpdater = Join-Path $stage 'scripts\auto_update.ps1'
     if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newEntry -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newCdp -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $newLocalization -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newUpdater -PathType Leaf)) {
         throw 'Архив не содержит обязательные файлы Companion.'
     }

@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import wuwa_tappo_companion as companion
@@ -24,13 +25,14 @@ class TappoLaunchSecurityTests(unittest.TestCase):
         app = object.__new__(companion.CompanionApp)
         app.cdp_status_var = FakeVar()
         app.root = FakeRoot()
+        app.dialogs = SimpleNamespace(showerror=mock.Mock())
         def fail_launch(**_kwargs):
             raise RuntimeError("diagnostic test")
         app._launch_tappo_impl = fail_launch
 
         with mock.patch.object(companion, "write_launch_log") as log:
-            with mock.patch.object(companion.messagebox, "showerror") as showerror:
-                app.launch_tappo()
+            app.launch_tappo()
+        showerror = app.dialogs.showerror
 
         self.assertIn("Ошибка обработчика запуска", app.cdp_status_var.value)
         self.assertIn("RuntimeError: diagnostic test", app.cdp_status_var.value)
@@ -81,14 +83,15 @@ class ExternalTappoRestartTests(unittest.TestCase):
         app.auto_farm_start_pending = False
         app.cdp_status_var = self.FakeVar()
         app.root = self.FakeRoot()
+        app.dialogs = SimpleNamespace(askyesno=mock.Mock())
         return app
 
     def test_declining_external_restart_leaves_tappo_running(self):
         app = self.make_app()
-        with mock.patch.object(companion.messagebox, "askyesno", return_value=False):
-            with mock.patch.object(companion, "request_tappo_close") as close_request:
-                with mock.patch.object(companion, "write_launch_log"):
-                    app._prompt_external_tappo_restart()
+        app.dialogs.askyesno.return_value = False
+        with mock.patch.object(companion, "request_tappo_close") as close_request:
+            with mock.patch.object(companion, "write_launch_log"):
+                app._prompt_external_tappo_restart()
         self.assertTrue(app.external_tappo_prompted)
         self.assertFalse(app.external_tappo_restart_pending)
         self.assertIn("оставлен запущенным", app.cdp_status_var.value)
@@ -97,10 +100,10 @@ class ExternalTappoRestartTests(unittest.TestCase):
     def test_accepting_external_restart_delegates_close_to_elevated_launcher(self):
         app = self.make_app()
         app.launch_tappo = mock.Mock()
-        with mock.patch.object(companion.messagebox, "askyesno", return_value=True):
-            with mock.patch.object(companion, "get_tappo_process_ids", return_value=[123, 456]):
-                with mock.patch.object(companion, "write_launch_log"):
-                    companion.CompanionApp._prompt_external_tappo_restart(app)
+        app.dialogs.askyesno.return_value = True
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[123, 456]):
+            with mock.patch.object(companion, "write_launch_log"):
+                companion.CompanionApp._prompt_external_tappo_restart(app)
         app.launch_tappo.assert_called_once_with(close_existing_process_ids=[123, 456])
         self.assertTrue(app.external_tappo_prompted)
         self.assertIn("штатно закрою", app.cdp_status_var.value)
@@ -108,10 +111,10 @@ class ExternalTappoRestartTests(unittest.TestCase):
     def test_external_restart_if_tappo_closed_during_prompt_uses_normal_launch(self):
         app = self.make_app()
         app.launch_tappo = mock.Mock()
-        with mock.patch.object(companion.messagebox, "askyesno", return_value=True):
-            with mock.patch.object(companion, "get_tappo_process_ids", return_value=[]):
-                with mock.patch.object(companion, "write_launch_log"):
-                    companion.CompanionApp._prompt_external_tappo_restart(app)
+        app.dialogs.askyesno.return_value = True
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[]):
+            with mock.patch.object(companion, "write_launch_log"):
+                companion.CompanionApp._prompt_external_tappo_restart(app)
         app.launch_tappo.assert_called_once_with()
 
     def test_elevated_helper_accepts_process_ids_and_sends_wm_close(self):
