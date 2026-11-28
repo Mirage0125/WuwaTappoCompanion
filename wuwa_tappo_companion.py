@@ -4161,7 +4161,7 @@ class CompanionApp:
                         "countdown", "profile-countdown", "profile-ready-hint",
                         "waiting-button", "ready", "disabled",
                     }:
-                        if previous_state is None:
+                        if previous_state in {None, "hidden"}:
                             report(
                                 tappo_cdp.format_chest_collection_status(side, "detected"),
                                 log_event=True,
