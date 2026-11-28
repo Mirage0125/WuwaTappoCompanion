@@ -24,10 +24,6 @@ dist/
 settings.json
 *.log
 
-# User-provided font files: keep them local unless redistribution rights are clear.
-fonts/*
-!fonts/README_RU.txt
-!fonts/.gitkeep
 
 # Editor / OS noise
 .vscode/

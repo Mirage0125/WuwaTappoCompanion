@@ -130,6 +130,16 @@ class ElevationHelperTests(unittest.TestCase):
         self.assertNotIn("$registryRoot.DeleteSubKey($candidate, $false)", text)
         self.assertIn("$key.DeleteValue($valueName, $false)", text)
 
+    def test_original_font_files_are_bundled(self):
+        fonts_dir = Path(__file__).resolve().parents[1] / "fonts"
+        font_files = [path for path in fonts_dir.iterdir()
+                      if path.is_file() and path.suffix.lower() in {".ttf", ".otf", ".ttc"}]
+        names = {path.name for path in font_files}
+        self.assertEqual(len(font_files), 19)
+        self.assertIn("ofont.ru_Faberge.ttf", names)
+        self.assertIn("Lagu Sans Regular.otf", names)
+        self.assertIn("Lagu Sans Regular Italic.otf", names)
+
     def test_custom_font_families_are_discovered_separately(self):
         self.assertEqual(
             companion.discover_font_families(["Segoe UI", "Faberge", "LaguSans-Regular"]),

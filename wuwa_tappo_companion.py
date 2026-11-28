@@ -164,7 +164,7 @@ def font_for_label_text(base_font, number_family: str, text: str):
 
 
 def load_private_fonts(root: tk.Tk) -> tuple[list[Path], Optional[str], Optional[str]]:
-    """Load optional user-provided fonts privately and return UI/numeric families."""
+    """Load bundled fonts privately and return UI/numeric families."""
     before: set[str] = set()
     try:
         before = set(tkfont.families(root))
@@ -1279,9 +1279,8 @@ class CompanionApp:
         write_launch_log("Сессия Companion начата")
         self.private_font_paths, private_family, number_family = load_private_fonts(root)
         self.ui_font_family = private_family or "Georgia"
-        # Lagu Sans is Latin-only and is used only for numeric values. When its
-        # licensed font file is present in fonts/ (or already installed), Tk
-        # discovers it here; Russian copy continues to use Faberge/Georgia.
+        # Lagu Sans is Latin-only and is used only for numeric values. Its
+        # bundled font files are loaded privately; Russian copy uses Faberge.
         self.number_font_family = number_family or "Segoe UI"
         self.root.title(f"{APP_NAME} v{VERSION}")
         self.root.geometry("996x632")
