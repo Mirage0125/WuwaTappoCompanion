@@ -28,10 +28,27 @@ class LocalizationTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(translate_text(source, "en"), expected)
 
+    def test_tappo_status_labels_use_complete_natural_english_phrases(self):
+        cases = {
+            "Подключение к оригинальному Tappo": "Original Tappo connection",
+            "Запустите Tappo через Companion": "Launch Tappo from Companion",
+            "Tappo уже запущен через Companion": "Tappo has already been launched by Companion",
+            "Wuwa Tappo запущен через Companion": "Wuwa Tappo was launched by Companion",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                translated = translate_text(source, "en")
+                self.assertEqual(translated, expected)
+                self.assertNotIn("через", translated)
+
     def test_dynamic_status_strings_keep_values_when_translated(self):
         self.assertEqual(
             translate_text("CDP подключён · порт 9222 · требуется вход в Tappo", "en"),
             "CDP connected · port 9222 · sign in to Tappo",
+        )
+        self.assertEqual(
+            translate_text("Подключено к оригинальному Tappo · локальный порт 9222", "en"),
+            "Connected to the original Tappo app · local port 9222",
         )
         self.assertEqual(
             translate_text("Синхронизировано: 1 200 · Списано: 300", "en"),

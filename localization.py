@@ -13,7 +13,7 @@ _DYNAMIC_PATTERNS = (
     (re.compile(r"^Отправлено Companion: ([\d ,]+)$"), lambda m: f"Sent by Companion: {m.group(1)}"),
     (re.compile(r"^Синхронизировано: (.*?) · Списано: (.*?)$"), lambda m: f"Synced: {m.group(1)} · Spent: {m.group(2)}"),
     (re.compile(r"^CDP подключён · порт (\d+) · требуется вход в Tappo$"), lambda m: f"CDP connected · port {m.group(1)} · sign in to Tappo"),
-    (re.compile(r"^Подключено к оригинальному Tappo · локальный порт (\d+)$"), lambda m: f"Connected to original Tappo · local port {m.group(1)}"),
+    (re.compile(r"^Подключено к оригинальному Tappo · локальный порт (\d+)$"), lambda m: f"Connected to the original Tappo app · local port {m.group(1)}"),
     (re.compile(r"^Осталось (\d{2}:\d{2})$"), lambda m: f"Time remaining: {m.group(1)}"),
     (re.compile(r"^Клавиша (.+)$"), lambda m: f"Hotkey: {m.group(1)}"),
     (re.compile(r"^(.+) — глобальная остановка AFK-фарма$"), lambda m: f"{m.group(1)} — global AFK farming stop"),
@@ -220,6 +220,11 @@ _TRANSLATIONS_EN.update(dict([
     ("Да", "Yes"),
     ("Нет", "No"),
     ("ОК", "OK"),
+    # Prefer complete, natural translations for Companion/Tappo status labels.
+    ("Подключение к оригинальному Tappo", "Original Tappo connection"),
+    ("Запустите Tappo через Companion", "Launch Tappo from Companion"),
+    ("Tappo уже запущен через Companion", "Tappo has already been launched by Companion"),
+    ("Wuwa Tappo запущен через Companion", "Wuwa Tappo was launched by Companion"),
 ]))
 
 class LocalizedStringVar(StringVar):
