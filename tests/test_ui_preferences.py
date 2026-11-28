@@ -117,27 +117,31 @@ class UiPreferenceTests(unittest.TestCase):
         self.assertIn("text_box.winfo_width()", source)
         self.assertIn("self._make_switch(row.control_box", source)
 
-    def test_switches_are_native_and_original_graphic_logo_is_preserved(self):
+    def test_switches_are_native_and_uploaded_companion_logo_and_navigation_art_are_used(self):
         from pathlib import Path
         source_path = Path(app.__file__).resolve()
         source = source_path.read_text(encoding="utf-8-sig")
-        logo_path = source_path.parent / "assets" / "WuwaTappoLogo.png"
+        asset_parts = source_path.parent / "assets" / "ui_bundle_parts"
         self.assertIn("Draw an accessible native ON/OFF pill", source)
         self.assertNotIn("ActiveButton.png", source)
         self.assertNotIn("InactiveButton.png", source)
-        self.assertIn('app_resource_path("assets/WuwaTappoLogo.png")', source)
-        self.assertTrue(logo_path.is_file(), "The original Wuwa Tappo logo asset must ship with the app")
-        self.assertIn('text="Companion"', source)
+        self.assertIn('load_companion_photo("WuwaTappoCompanionLogo.png")', source)
+        self.assertIn('load_companion_photo(filename)', source)
+        self.assertNotIn('logo_holder, text="Companion"', source)
         self.assertIn("self.logo_image = logo", source)
+        self.assertTrue((asset_parts / "01.b64").is_file())
+        self.assertTrue((asset_parts / "10.b64").is_file())
 
-    def test_exe_build_requires_and_bundles_the_graphic_logo(self):
+    def test_exe_build_requires_and_bundles_companion_artwork_and_updater(self):
         from pathlib import Path
         root = Path(app.__file__).resolve().parent
         build_script = (root / "Build_EXE.bat").read_text(encoding="utf-8-sig")
         self.assertIn('"assets;assets"', build_script)
-        self.assertIn('assets\\WuwaTappoLogo.png', build_script)
+        self.assertIn('"scripts;scripts"', build_script)
+        self.assertIn('assets\\ui_bundle_parts\\01.b64', build_script)
+        self.assertIn('scripts\\auto_update_exe.ps1', build_script)
         self.assertIn(":missing_logo", build_script)
-        self.assertTrue((root / "assets" / "WuwaTappoLogo.png").is_file())
+        self.assertTrue((root / "scripts" / "auto_update_exe.ps1").is_file())
 
     def test_manual_update_button_is_present_and_uses_the_same_release_checker(self):
         from pathlib import Path
@@ -337,6 +341,25 @@ class UiPreferenceTests(unittest.TestCase):
             0,
         )
 
+
+    def test_automatic_updates_default_to_enabled_and_persist_explicit_opt_out(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=True)', source)
+        self.assertIn('data.get("auto_install_updates_opt_out") is not True', source)
+        self.assertIn('"auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get())', source)
+        self.assertIn('self._try_install_pending_exe_update()', source)
+
+    def test_release_contains_full_exe_updater_and_image_bundle(self):
+        from pathlib import Path
+        root = Path(app.__file__).resolve().parent
+        package_script = (root / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
+        workflow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("'scripts/auto_update_exe.ps1'", package_script)
+        self.assertIn("WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Windows_x64.exe", workflow)
+        self.assertTrue((root / "scripts" / "auto_update_exe.ps1").is_file())
+        for index in range(1, 11):
+            self.assertTrue((root / "assets" / "ui_bundle_parts" / f"{index:02d}.b64").is_file())
 
 if __name__ == "__main__":
     unittest.main()

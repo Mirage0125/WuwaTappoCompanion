@@ -18,6 +18,7 @@ _TEST_RELEASE_PATTERN = re.compile(r"^(?:test|тест|beta|preview)\b", re.IGNO
 _REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+_MAX_EXE_DOWNLOAD_BYTES = 128 * 1024 * 1024
 _MAX_ARCHIVE_UNPACKED_BYTES = 100 * 1024 * 1024
 _MAX_ARCHIVE_FILES = 500
 
@@ -35,6 +36,10 @@ class LatestRelease:
     update_url: str = ""
     checksum_asset_name: str = ""
     checksum_url: str = ""
+    exe_asset_name: str = ""
+    exe_url: str = ""
+    exe_checksum_asset_name: str = ""
+    exe_checksum_url: str = ""
 
 
 def parse_version(value: str) -> tuple[int, ...]:
@@ -152,6 +157,25 @@ def fetch_latest_release(
             raise RuntimeError("GitHub вернул неожиданный адрес контрольной суммы")
         checksum_url = expected if actual == expected else ""
 
+    exe_name = f"WuwaTappo_Companion_v{version}_Windows_x64.exe"
+    exe_checksum_name = exe_name + ".sha256"
+    exe_asset = asset_map.get(exe_name)
+    exe_checksum_asset = asset_map.get(exe_checksum_name)
+    exe_url = ""
+    exe_checksum_url = ""
+    if exe_asset:
+        expected = _release_asset_url(repository, tag_name, exe_name)
+        actual = str(exe_asset.get("browser_download_url") or "")
+        if actual and actual != expected:
+            raise RuntimeError("GitHub вернул неожиданный адрес EXE-сборки")
+        exe_url = expected if actual == expected else ""
+    if exe_checksum_asset:
+        expected = _release_asset_url(repository, tag_name, exe_checksum_name)
+        actual = str(exe_checksum_asset.get("browser_download_url") or "")
+        if actual and actual != expected:
+            raise RuntimeError("GitHub вернул неожиданный адрес SHA-256 EXE-сборки")
+        exe_checksum_url = expected if actual == expected else ""
+
     return LatestRelease(
         tag_name=tag_name,
         version=version,
@@ -162,6 +186,10 @@ def fetch_latest_release(
         update_url=update_url,
         checksum_asset_name=checksum_name,
         checksum_url=checksum_url,
+        exe_asset_name=exe_name if exe_url else "",
+        exe_url=exe_url,
+        exe_checksum_asset_name=exe_checksum_name if exe_checksum_url else "",
+        exe_checksum_url=exe_checksum_url,
     )
 
 
@@ -252,6 +280,17 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             "localization.py",
             "update_checker.py",
             "scripts/auto_update.ps1",
+            "scripts/auto_update_exe.ps1",
+            "assets/ui_bundle_parts/01.b64",
+            "assets/ui_bundle_parts/02.b64",
+            "assets/ui_bundle_parts/03.b64",
+            "assets/ui_bundle_parts/04.b64",
+            "assets/ui_bundle_parts/05.b64",
+            "assets/ui_bundle_parts/06.b64",
+            "assets/ui_bundle_parts/07.b64",
+            "assets/ui_bundle_parts/08.b64",
+            "assets/ui_bundle_parts/09.b64",
+            "assets/ui_bundle_parts/10.b64",
         }
         missing = sorted(required - names)
         if missing:
@@ -314,5 +353,58 @@ def download_update_archive(
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".download")
     temporary.write_bytes(archive_bytes)
+    temporary.replace(target)
+    return target
+
+
+def download_exe_update(
+    release: LatestRelease,
+    destination: str | Path,
+    *,
+    timeout: float = 120.0,
+    opener: Optional[Callable] = None,
+) -> Path:
+    """Download a complete Windows EXE release and verify its published SHA-256."""
+    expected_name = f"WuwaTappo_Companion_v{release.version}_Windows_x64.exe"
+    expected_checksum = expected_name + ".sha256"
+    if (
+        release.exe_asset_name != expected_name
+        or release.exe_checksum_asset_name != expected_checksum
+        or not release.repository
+    ):
+        raise RuntimeError("У релиза нет полной Windows EXE-сборки с контрольной суммой")
+    expected_exe_url = _release_asset_url(release.repository, release.tag_name, expected_name)
+    expected_checksum_url = _release_asset_url(release.repository, release.tag_name, expected_checksum)
+    if release.exe_url != expected_exe_url or release.exe_checksum_url != expected_checksum_url:
+        raise RuntimeError("Адреса EXE-сборки не совпадают с опубликованным релизом")
+
+    exe_bytes = _download_bytes(
+        release.exe_url, limit=_MAX_EXE_DOWNLOAD_BYTES, timeout=timeout,
+        opener=opener, description=expected_name,
+    )
+    checksum_bytes = _download_bytes(
+        release.exe_checksum_url, limit=4096, timeout=timeout,
+        opener=opener, description=expected_checksum,
+    )
+    try:
+        checksum_text = checksum_bytes.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("Файл SHA-256 EXE имеет неизвестную кодировку") from exc
+    match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", checksum_text)
+    actual_filename = ""
+    if match:
+        actual_filename = match.group(2).strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if not match or actual_filename != expected_name:
+        raise RuntimeError("Файл SHA-256 EXE имеет неверный формат или имя сборки")
+    actual_hash = hashlib.sha256(exe_bytes).hexdigest()
+    if actual_hash.lower() != match.group(1).lower():
+        raise RuntimeError("Контрольная сумма EXE не совпала; установка отменена")
+    if len(exe_bytes) < 1024 * 1024 or not exe_bytes.startswith(b"MZ"):
+        raise RuntimeError("Загруженный файл не похож на корректную Windows EXE-сборку")
+
+    target = Path(destination).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".download")
+    temporary.write_bytes(exe_bytes)
     temporary.replace(target)
     return target

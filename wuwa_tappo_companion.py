@@ -9,6 +9,7 @@ calls game APIs or reads credentials.
 from __future__ import annotations
 
 import base64
+import io
 import ctypes
 import shutil
 import json
@@ -33,10 +34,10 @@ from typing import Iterable, Optional
 
 import tappo_cdp
 from localization import LocalizedStringVar, translate_text
-from update_checker import (LatestRelease, check_for_update, download_update_archive, fetch_latest_release, is_newer_version)
+from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.9"
+VERSION = "1.7.0"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -162,6 +163,55 @@ def app_resource_path(filename: str) -> Path:
     """Resolve a bundled resource both in source and PyInstaller builds."""
     bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return bundle_root / filename
+
+
+
+
+
+_UI_ASSET_DATA_CACHE: dict[str, bytes] = {}
+_UI_ASSET_ARCHIVE_CACHE: Optional[dict[str, bytes]] = None
+
+
+def load_companion_photo(filename: str) -> tk.PhotoImage:
+    """Load user-supplied Companion artwork, preferring the exact uploaded asset bundle."""
+    global _UI_ASSET_ARCHIVE_CACHE
+    if filename not in _UI_ASSET_DATA_CACHE:
+        part_dir = app_resource_path("assets/ui_bundle_parts")
+        parts = sorted(part_dir.glob("*.b64")) if part_dir.is_dir() else []
+        if parts:
+            try:
+                encoded = "".join(path.read_text(encoding="ascii").strip() for path in parts)
+                archive_bytes = base64.b64decode(encoded, validate=True)
+                with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as archive:
+                    names = set(archive.namelist())
+                    required = {
+                        "assets/WuwaTappoCompanionLogo.png",
+                        "assets/home.png", "assets/homeA.png",
+                        "assets/auto.png", "assets/autoA.png",
+                        "assets/set.png", "assets/setA.png",
+                        "assets/logs.png", "assets/logsA.png",
+                        "assets/close.png", "assets/max.png", "assets/min.png",
+                    }
+                    missing = sorted(required - names)
+                    if missing:
+                        raise OSError("В комплекте графики Companion отсутствуют: " + ", ".join(missing))
+                    _UI_ASSET_ARCHIVE_CACHE = {
+                        name.removeprefix("assets/"): archive.read(name)
+                        for name in sorted(required)
+                    }
+            except (OSError, ValueError, zipfile.BadZipFile, KeyError) as exc:
+                write_launch_log(f"Не удалось прочитать комплект UI-ресурсов Companion: {exc}")
+                _UI_ASSET_ARCHIVE_CACHE = {}
+        else:
+            _UI_ASSET_ARCHIVE_CACHE = {}
+        _UI_ASSET_DATA_CACHE.update(_UI_ASSET_ARCHIVE_CACHE)
+    data = _UI_ASSET_DATA_CACHE.get(filename)
+    if data is not None:
+        return tk.PhotoImage(data=base64.b64encode(data).decode("ascii"))
+    fallback = app_resource_path(f"assets/{filename}")
+    if not fallback.is_file():
+        raise FileNotFoundError(f"Не найден графический ресурс Companion: {filename}")
+    return tk.PhotoImage(file=str(fallback))
 
 
 def discover_font_families(available: Iterable[str]) -> tuple[Optional[str], Optional[str]]:
@@ -1412,8 +1462,8 @@ class CompanionApp:
         self.require_tappo_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=False)
         self.auto_farm_on_start_var = tk.BooleanVar(value=False)
-        # Old releases defaulted to silent installation. Require a fresh, explicit opt-in.
-        self.auto_install_updates_var = tk.BooleanVar(value=False)
+        # Automatic installation is on by default; only an explicit saved opt-out disables it.
+        self.auto_install_updates_var = tk.BooleanVar(value=True)
         self.language_var = tk.StringVar(value="Русский")
         self.ui_scale = 1.0
         self._auto_scale_after_id = None
@@ -1429,6 +1479,7 @@ class CompanionApp:
         self.auto_install_updates_switch = None
         self._pending_update_release: Optional[LatestRelease] = None
         self._pending_update_archive: Optional[Path] = None
+        self._pending_exe_update: Optional[Path] = None
         self._update_download_busy = False
         self._update_install_started = False
         self._update_installer_process: Optional[subprocess.Popen] = None
@@ -1652,9 +1703,7 @@ class CompanionApp:
         key = ("current", page, "active" if active else "inactive")
         if key not in self.nav_icon_cache:
             filename = navigation_icon_filename(page, active)
-            self.nav_icon_cache[key] = tk.PhotoImage(
-                file=str(app_resource_path(f"assets/{filename}"))
-            )
+            self.nav_icon_cache[key] = load_companion_photo(filename)
         return self.nav_icon_cache[key]
 
     def _toolbar_icon(self, name: str) -> tk.PhotoImage:
@@ -1664,9 +1713,7 @@ class CompanionApp:
                         "minimize": "min.png"}.get(name)
             if filename is None:
                 raise ValueError(f"Неизвестная кнопка заголовка: {name}")
-            self.toolbar_icon_cache[key] = tk.PhotoImage(
-                file=str(app_resource_path(f"assets/{filename}"))
-            )
+            self.toolbar_icon_cache[key] = load_companion_photo(filename)
         return self.toolbar_icon_cache[key]
 
     def _t(self, value: object) -> str:
@@ -1918,27 +1965,23 @@ class CompanionApp:
     def _build_sidebar(self, parent: tk.Frame) -> None:
         p = self.palette
         scale = self.ui_scale
-        # Keep the original graphic logo; "Companion" is a separate native label,
-        # not rasterized into the logo artwork.
+        # Use the full Companion logo supplied in assets(1).zip; the PNG already
+        # contains the word Companion, so no extra text label is drawn beneath it.
         logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(156 * scale))
         logo_holder.pack(fill="x")
         logo_holder.pack_propagate(False)
-        logo_path = app_resource_path("assets/WuwaTappoLogo.png")
         try:
-            logo = tk.PhotoImage(file=str(logo_path))
-            # The optimized source PNG is already at the intended 189x102 display size.
+            logo = load_companion_photo("WuwaTappoCompanionLogo.png")
+            if logo.width() > 250:
+                logo = logo.subsample(3, 3)
             self.logo_image = logo
             tk.Label(logo_holder, image=self.logo_image, bg=p["sidebar"], bd=0).pack(
                 anchor="center", pady=(int(5 * scale), 0)
             )
-            self._smart_label(
-                logo_holder, text="Companion", bg=p["sidebar"], fg=p["button_text"],
-                font=self._ui_font(13, "bold"),
-            ).pack(anchor="center", pady=(0, int(3 * scale)))
         except (OSError, tk.TclError):
             self._smart_label(
-                logo_holder, text="Wuwa Tappo", bg=p["sidebar"], fg=p["accent"],
-                font=self._ui_font(18, "bold"), justify="center",
+                logo_holder, text="Wuwa Tappo Companion", bg=p["sidebar"], fg=p["accent"],
+                font=self._ui_font(16, "bold"), justify="center",
             ).pack(expand=True, anchor="center")
 
         nav = tk.Frame(parent, bg=p["sidebar"])
@@ -3070,12 +3113,14 @@ class CompanionApp:
             f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
         )
         if getattr(sys, "frozen", False):
-            self.update_check_status_var.set(
-                "Для EXE нужна полная новая сборка · Update.zip не устанавливается в EXE"
-            )
-            write_launch_log("Автообновление пропущено: текущая установка собрана в EXE")
-            if user_requested:
+            if self.auto_install_updates_var.get():
+                self._download_exe_update(release)
+            elif user_requested:
                 self._show_update_offer(release)
+            else:
+                self.update_check_status_var.set(
+                    f"Доступна версия {release.version} · автоматическая установка выключена"
+                )
             return
         if self.auto_install_updates_var.get():
             self._download_update_release(release)
@@ -3090,7 +3135,12 @@ class CompanionApp:
     def _on_auto_update_setting_change(self) -> None:
         self._save_settings()
         if self.auto_install_updates_var.get():
-            if self._pending_update_archive is not None:
+            if getattr(sys, "frozen", False):
+                if self._pending_exe_update is not None:
+                    self._try_install_pending_exe_update()
+                elif self._pending_update_release is not None:
+                    self._download_exe_update(self._pending_update_release)
+            elif self._pending_update_archive is not None:
                 self._try_install_pending_update()
             elif self._pending_update_release is not None:
                 self._download_update_release(self._pending_update_release)
@@ -3099,6 +3149,156 @@ class CompanionApp:
         else:
             self.update_check_status_var.set("Автоустановка обновлений выключена · Companion не будет закрываться для установки")
             write_launch_log("Автоматическая установка обновлений выключена пользователем")
+
+    def _download_exe_update(self, release: LatestRelease) -> None:
+        """Download the full EXE build for frozen installations."""
+        if self.closing or self._update_download_busy or self._update_install_started:
+            return
+        if not IS_WINDOWS or not release.exe_url or not release.exe_checksum_url:
+            self.update_check_status_var.set("В релизе нет проверенной Windows EXE-сборки")
+            write_launch_log(f"Для v{release.version} отсутствует комплект EXE + SHA-256")
+            return
+        if self._pending_exe_update is not None and self._pending_exe_update.is_file():
+            self._try_install_pending_exe_update()
+            return
+        self._update_download_busy = True
+        self.update_check_status_var.set(f"Скачиваю полную EXE-сборку v{release.version} с GitHub…")
+        destination = settings_path().parent / "updates" / (
+            f"WuwaTappo_Companion_v{release.version}_Windows_x64.exe"
+        )
+        threading.Thread(
+            target=self._download_exe_update_worker,
+            args=(release, destination),
+            name="GitHubExeUpdateDownload",
+            daemon=True,
+        ).start()
+
+    def _download_exe_update_worker(self, release: LatestRelease, destination: Path) -> None:
+        try:
+            executable = download_exe_update(
+                release, destination, timeout=120.0
+            )
+        except Exception as exc:
+            message = str(exc)
+            try:
+                self.root.after(0, self._finish_exe_update_download_error, release, message)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+        try:
+            self.root.after(0, self._finish_exe_update_download, release, executable)
+        except (tk.TclError, RuntimeError):
+            return
+
+    def _finish_exe_update_download_error(self, release: LatestRelease, message: str) -> None:
+        if self.closing:
+            return
+        self._update_download_busy = False
+        self.update_check_status_var.set(f"Не удалось скачать EXE v{release.version}: {message[:110]}")
+        write_launch_log(f"Автозагрузка EXE v{release.version} не удалась: {message}")
+
+    def _finish_exe_update_download(self, release: LatestRelease, executable: Path) -> None:
+        if self.closing:
+            return
+        self._update_download_busy = False
+        self._pending_update_release = release
+        self._pending_exe_update = executable
+        self.update_check_status_var.set(
+            f"Полная сборка v{release.version} скачана · ожидание закрытия Tappo"
+        )
+        write_launch_log(
+            f"EXE v{release.version} скачан и проверен SHA-256: {executable}"
+        )
+        self._try_install_pending_exe_update()
+
+    def _try_install_pending_exe_update(self) -> None:
+        """Replace a frozen EXE only after Companion and original Tappo are idle."""
+        if (
+            self.closing
+            or self._update_install_started
+            or not self.auto_install_updates_var.get()
+            or self._pending_update_release is None
+            or self._pending_exe_update is None
+            or not self._pending_exe_update.is_file()
+            or not getattr(sys, "frozen", False)
+        ):
+            return
+        if (
+            self.running
+            or self.tappo_running
+            or self.launch_pending
+            or self.auto_farm_start_pending
+            or self.external_tappo_restart_pending
+            or is_tappo_running()
+        ):
+            self.update_check_status_var.set(
+                f"EXE v{self._pending_update_release.version} скачан · "
+                "установка после остановки автофарма и закрытия Tappo"
+            )
+            return
+        if not IS_WINDOWS:
+            self.update_check_status_var.set("Автоустановка EXE доступна только в Windows 10/11")
+            return
+
+        release = self._pending_update_release
+        executable = self._pending_exe_update
+        target_exe = Path(sys.executable).resolve()
+        source_helper = app_resource_path("scripts/auto_update_exe.ps1")
+        if not source_helper.is_file():
+            self.update_check_status_var.set("В сборке отсутствует EXE-установщик обновлений")
+            write_launch_log(f"Не найден helper EXE-обновлений: {source_helper}")
+            return
+        bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_ExeUpdater_"))
+        try:
+            helper_path = bootstrap_dir / "auto_update_exe.ps1"
+            shutil.copy2(source_helper, helper_path)
+            ready_path = bootstrap_dir / "updater.ready"
+            backup_root = settings_path().parent / "exe-update-backups"
+            log_path = launch_log_path()
+            arguments = [
+                "powershell.exe", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                "-File", str(helper_path),
+                "-TargetExePath", str(target_exe),
+                "-ArchivePath", str(executable),
+                "-ParentProcessId", str(os.getpid()),
+                "-ExpectedVersion", release.version,
+                "-BackupRoot", str(backup_root),
+                "-LogPath", str(log_path),
+                "-ReadyPath", str(ready_path),
+            ]
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+            self._save_settings()
+            installer_process = subprocess.Popen(
+                arguments,
+                cwd=str(target_exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creation_flags,
+            )
+            self._update_install_started = True
+            self._update_installer_process = installer_process
+            self._update_installer_ready_path = ready_path
+            self._update_installer_started_at = time.monotonic()
+            self.update_check_status_var.set(
+                f"Подтверждаю запуск установщика EXE v{release.version} · Companion пока не закрывается"
+            )
+            write_launch_log(
+                f"Запущен отдельный PowerShell-установщик EXE v{release.version}; "
+                f"ожидаю предварительной проверки; target={target_exe}"
+            )
+            self.root.after(150, self._poll_update_installer_start)
+        except Exception as exc:
+            self._update_install_started = False
+            self._update_installer_process = None
+            self._update_installer_ready_path = None
+            self._update_installer_started_at = None
+            self.update_check_status_var.set(f"Не удалось начать установку EXE: {str(exc)[:110]}")
+            write_launch_log(f"Не удалось запустить EXE-установщик v{release.version}: {exc}")
 
     def _download_update_release(self, release: LatestRelease) -> None:
         if self.closing or self._update_download_busy or self._update_install_started:
@@ -3744,7 +3944,7 @@ class CompanionApp:
             self.require_tappo_var.set(bool(data.get("require_tappo", True)))
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
             # Do not inherit the old silent-install default. Only a fresh explicit opt-in counts.
-            self.auto_install_updates_var.set(data.get("auto_install_updates_opt_in") is True)
+            self.auto_install_updates_var.set(data.get("auto_install_updates_opt_out") is not True)
             saved_language = str(data.get("language", "ru")).strip().casefold()
             self.locale = "en" if saved_language in {"en", "english"} else "ru"
             self.language_var.set("English" if self.locale == "en" else "Русский")
@@ -3818,6 +4018,7 @@ class CompanionApp:
                 "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
                 "auto_install_updates": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_in": bool(self.auto_install_updates_var.get()),
+                "auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get()),
                 "language": self.locale,
                 # Keep the legacy config key fixed to light for older builds/tools.
                 "theme": "Основная белая тема",
@@ -4104,7 +4305,10 @@ class CompanionApp:
             self.stop(show_message=False)
             self.status_var.set("Остановлено: Wuwa Tappo закрыт")
 
-        self._try_install_pending_update()
+        if getattr(sys, "frozen", False):
+            self._try_install_pending_exe_update()
+        else:
+            self._try_install_pending_update()
         self.root.after(POLL_MS, self._monitor_tick)
 
     # --------------------------- target picker -----------------------------

@@ -41,7 +41,7 @@ $patchItems = @(
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
     'tests/test_ui_preferences.py', 'tests/test_elevation_helpers.py',
     'tests/test_font_bundle.py', 'tests/test_auto_update.py',
-    'scripts/auto_update.ps1',
+    'scripts/auto_update.ps1', 'scripts/auto_update_exe.ps1',
     'Build_EXE.bat', 'scripts/package_release.ps1'
 )
 foreach ($item in $patchItems) {
