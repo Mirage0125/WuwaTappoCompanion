@@ -165,6 +165,30 @@ class AutomaticUpdateTests(unittest.TestCase):
                     opener=self.make_opener(archive, checksum),
                 )
 
+    def test_release_metadata_finds_exact_exe_and_checksum_assets(self):
+        version = "1.7.0"
+        tag = "v" + version
+        exe_name = f"WuwaTappo_Companion_v{version}_Windows_x64.exe"
+        checksum_name = exe_name + ".sha256"
+        payload = {
+            "tag_name": tag,
+            "name": "Wuwa Tappo Companion " + version,
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": exe_name, "browser_download_url": f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{exe_name}"},
+                {"name": checksum_name, "browser_download_url": f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{checksum_name}"},
+            ],
+        }
+        latest = updater.fetch_latest_release(
+            "Mirage0125/WuwaTappoCompanion",
+            opener=lambda *_args, **_kwargs: FakeResponse(payload),
+        )
+        self.assertEqual(latest.exe_asset_name, exe_name)
+        self.assertTrue(latest.exe_url.endswith(exe_name))
+        self.assertEqual(latest.exe_checksum_asset_name, checksum_name)
+        self.assertTrue(latest.exe_checksum_url.endswith(checksum_name))
+
     def test_download_verifies_complete_windows_exe_and_sha256(self):
         import hashlib
         version = "1.7.0"
