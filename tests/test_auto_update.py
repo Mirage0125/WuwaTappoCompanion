@@ -242,7 +242,7 @@ class AutomaticUpdateTests(unittest.TestCase):
         def opener(request, timeout):
             return FakeResponse(("0" * 64) + "  " + name) if request.full_url.endswith(".sha256") else FakeResponse(executable)
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            with self.assertRaisesRegex(RuntimeError, "Контрольная сумма EXE"):
                 updater.download_exe_update(release, Path(folder) / name, opener=opener)
 
     def test_download_rejects_non_github_asset_urls(self):
