@@ -96,15 +96,27 @@ class UiPreferenceTests(unittest.TestCase):
         self.assertIn("text_box.winfo_width()", source)
         self.assertIn("self._make_switch(row.control_box", source)
 
-    def test_switches_and_brand_are_native_not_pngs(self):
+    def test_switches_are_native_and_original_graphic_logo_is_preserved(self):
         from pathlib import Path
-        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        source_path = Path(app.__file__).resolve()
+        source = source_path.read_text(encoding="utf-8-sig")
+        logo_path = source_path.parent / "assets" / "WuwaTappoLogo.png"
         self.assertIn("Draw an accessible native ON/OFF pill", source)
         self.assertNotIn("ActiveButton.png", source)
         self.assertNotIn("InactiveButton.png", source)
-        self.assertNotIn("WuwaTappoLogo.png", source)
-        self.assertIn('text="Wuwa"', source)
-        self.assertIn('text="Tappo"', source)
+        self.assertIn('app_resource_path("assets/WuwaTappoLogo.png")', source)
+        self.assertTrue(logo_path.is_file(), "The original Wuwa Tappo logo asset must ship with the app")
+        self.assertIn('text="Companion"', source)
+        self.assertIn("self.logo_image = logo", source)
+
+    def test_exe_build_requires_and_bundles_the_graphic_logo(self):
+        from pathlib import Path
+        root = Path(app.__file__).resolve().parent
+        build_script = (root / "Build_EXE.bat").read_text(encoding="utf-8-sig")
+        self.assertIn('"assets;assets"', build_script)
+        self.assertIn('assets\\WuwaTappoLogo.png', build_script)
+        self.assertIn(":missing_logo", build_script)
+        self.assertTrue((root / "assets" / "WuwaTappoLogo.png").is_file())
 
     def test_manual_update_button_is_present_and_uses_the_same_release_checker(self):
         from pathlib import Path

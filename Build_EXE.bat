@@ -5,6 +5,7 @@ cd /d "%~dp0"
 
 if not exist "fonts\ofont.ru_Faberge.ttf" goto missing_fonts
 if not exist "fonts\Lagu Sans Regular.otf" goto missing_fonts
+if not exist "assets\WuwaTappoLogo.png" goto missing_logo
 
 echo This step downloads PyInstaller from PyPI if it is not installed.
 py -3 -m pip install --upgrade pyinstaller
@@ -20,6 +21,12 @@ exit /b 0
 :missing_fonts
 echo ERROR: Required font files are missing from the fonts folder.
 echo Restore Faberge and Lagu Sans Regular before building the EXE.
+pause
+exit /b 1
+
+:missing_logo
+echo ERROR: Required Wuwa Tappo logo is missing from assets.
+echo Restore assets\WuwaTappoLogo.png before building the EXE.
 pause
 exit /b 1
 

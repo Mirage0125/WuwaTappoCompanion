@@ -33,7 +33,7 @@ import tappo_cdp
 from update_checker import (LatestRelease, check_for_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 
@@ -1706,18 +1706,28 @@ class CompanionApp:
     def _build_sidebar(self, parent: tk.Frame) -> None:
         p = self.palette
         scale = self.ui_scale
-        logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(148 * scale))
+        # Keep the original graphic logo; "Companion" is a separate native label,
+        # not rasterized into the logo artwork.
+        logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(156 * scale))
         logo_holder.pack(fill="x")
         logo_holder.pack_propagate(False)
-        brand = tk.Frame(logo_holder, bg=p["sidebar"])
-        brand.pack(expand=True, anchor="center", pady=(int(5 * scale), 0))
-        self._smart_label(brand, text="Wuwa", bg=p["sidebar"], fg=p["accent"],
-                 font=self._ui_font(25, "bold"), justify="center").pack(anchor="center")
-        self._smart_label(brand, text="Tappo", bg=p["sidebar"], fg=p["button_text"],
-                 font=self._ui_font(24, "bold"), justify="center").pack(anchor="center", pady=(0, 0))
-        tk.Frame(brand, bg=p["accent"], height=max(2, int(2 * scale)), width=int(68 * scale)).pack(
-            anchor="center", pady=(int(5 * scale), 0)
-        )
+        logo_path = app_resource_path("assets/WuwaTappoLogo.png")
+        try:
+            logo = tk.PhotoImage(file=str(logo_path))
+            # The optimized source PNG is already at the intended 189x102 display size.
+            self.logo_image = logo
+            tk.Label(logo_holder, image=self.logo_image, bg=p["sidebar"], bd=0).pack(
+                anchor="center", pady=(int(5 * scale), 0)
+            )
+            self._smart_label(
+                logo_holder, text="Companion", bg=p["sidebar"], fg=p["button_text"],
+                font=self._ui_font(13, "bold"),
+            ).pack(anchor="center", pady=(0, int(3 * scale)))
+        except (OSError, tk.TclError):
+            self._smart_label(
+                logo_holder, text="Wuwa Tappo", bg=p["sidebar"], fg=p["accent"],
+                font=self._ui_font(18, "bold"), justify="center",
+            ).pack(expand=True, anchor="center")
 
         nav = tk.Frame(parent, bg=p["sidebar"])
         nav.pack(fill="x", pady=int(10 * scale))
