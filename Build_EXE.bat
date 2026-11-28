@@ -3,6 +3,7 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 
+if not exist "icon.ico" goto missing_icon
 if not exist "fonts\ofont.ru_Faberge.ttf" goto missing_fonts
 if not exist "fonts\Lagu Sans Regular.otf" goto missing_fonts
 if not exist "assets\ui_bundle_parts\01.b64" goto missing_logo
