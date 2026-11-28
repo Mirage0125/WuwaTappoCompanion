@@ -18,6 +18,11 @@ class LocalizationTests(unittest.TestCase):
             "Автоматически устанавливать обновления": "Install updates automatically",
             "Ожидание файла кликов": "Waiting for click file",
             "Автосбор сундуков остановлен": "Chest collection stopped",
+            "Автопроверка при запуске": "Automatic check on startup",
+            "AFK-фарм остановлен": "AFK farming stopped",
+            "Автосбор сундуков не запущен": "Chest collection is not running",
+            "Точка не выбрана": "No target selected",
+            "Оригинальный Wuwa Tappo запущен": "Original Wuwa Tappo started",
         }
         for source, expected in required.items():
             with self.subTest(source=source):

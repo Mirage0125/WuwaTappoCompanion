@@ -3855,7 +3855,7 @@ class CompanionApp:
             self.auto_farm_start_pending = False
 
     def _on_language_change(self, _event=None) -> None:
-        # Russian is currently the only implemented locale.
+        # Apply the selected locale and rebuild the visible controls.
         selected = str(self.language_var.get()).strip().casefold()
         self.locale = "en" if selected in {"en", "english"} else "ru"
         self.language_var.set("English" if self.locale == "en" else "Русский")

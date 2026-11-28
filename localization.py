@@ -186,6 +186,36 @@ def translate_text(value: object, language: str = "ru") -> str:
         translated = translated.replace(source, target)
     return translated
 
+
+_TRANSLATIONS_EN.update(dict([
+    ("Автопроверка при запуске", "Automatic check on startup"),
+    ("Автосбор сундуков не запущен", "Chest collection is not running"),
+    ("AFK-фарм остановлен", "AFK farming stopped"),
+    ("Проверяю Wuwa Tappo…", "Checking Wuwa Tappo…"),
+    ("Войдите в WuwaTappo", "Sign in to WuwaTappo"),
+    ("Точка не выбрана", "No target selected"),
+    ("Автокликер набирает клики, автофарм параллельно собирает сундуки. Курсор занят кликами.", "The autoclicker accumulates clicks while autofarm collects chests. The cursor is used for clicks."),
+    ("Обе функции работают параллельно. Курсор занят автокликером.", "Both features run in parallel. The cursor is used by the autoclicker."),
+    ("Только сбор готовых сундуков. Companion не двигает мышь и не генерирует клики — можно работать за компьютером.", "Collect ready chests only. Companion does not move the mouse or generate clicks, so you can keep using your PC."),
+    ("Только накопление кликов. Автоматическое открытие сундуков отключено; физический способ может занимать курсор.", "Accumulate clicks only. Automatic chest opening is disabled; physical clicking may use the cursor."),
+    ("ЗАПУСТИТЬ ТОЛЬКО АВТОКЛИКЕР", "START AUTOCLICKER ONLY"),
+    ("ЗАПУСТИТЬ ТОЛЬКО АВТОФАРМ", "START AUTOFARM ONLY"),
+    ("Оригинальный Wuwa Tappo запущен", "Original Wuwa Tappo started"),
+    ("Автосбор сундуков не запущен", "Chest collection is not running"),
+    ("Путь к WuwaTappo.exe не сохранён или недействителен; открываю диалог выбора", "The WuwaTappo.exe path is missing or invalid; opening the file picker"),
+    ("Автозагрузка Windows доступна только в Windows.", "Windows startup is only available on Windows."),
+    ("Запуск Wuwa Tappo уже выполняется · повторный запуск не нужен", "Wuwa Tappo is already starting · no second launch is needed"),
+    ("Запуск отменён · Wuwa Tappo не запускался", "Launch cancelled · Wuwa Tappo was not started"),
+    ("Закрой Tappo и запусти здесь", "Close Tappo and launch it here"),
+    ("Не найден выбранный файл WuwaTappo.exe", "The selected WuwaTappo.exe file could not be found"),
+    ("Точка не выбрана", "No target selected"),
+    ("Ожидаю закрытия уже запущенного Wuwa Tappo…", "Waiting for the already running Wuwa Tappo to close…"),
+    ("Сначала полностью закрой Wuwa Tappo и дождись завершения запуска в Companion.", "Close Wuwa Tappo completely first and wait for the Companion launch process to finish."),
+    ("Проверь журнал запуска и путь к локальной папке Companion.", "Check the launch log and the local Companion folder path."),
+    ("Установлена версия: {VERSION}", "Installed version: {VERSION}"),
+    ("Отправлено Companion: 0", "Sent by Companion: 0"),
+]))
+
 class LocalizedStringVar(StringVar):
     """StringVar that keeps the source text and updates its display on locale changes."""
     def __init__(self, master=None, value="", translator: Callable[[object], str] | None = None):
