@@ -1,52 +1,42 @@
 name: Build release archives
-
 on:
   push:
-    tags:
-      - 'v*.*.*'
-
+    branches: [main]
+    paths: ['VERSION.txt']
+  workflow_dispatch:
 permissions:
   contents: write
-
 jobs:
   package:
     runs-on: windows-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-
-      - name: Validate release tag and source version
+      - name: Restore and apply staged release
+        shell: pwsh
+        run: ./scripts/prepare_release.ps1 -Version (Get-Content VERSION.txt -Raw).Trim()
+      - name: Validate version
         shell: pwsh
         run: |
-          $tagVersion = "${{ github.ref_name }}" -replace '^v', ''
-          $sourceVersion = (Get-Content VERSION.txt -Raw).Trim()
-          if ($tagVersion -ne $sourceVersion) {
-            throw "Release tag v$tagVersion does not match VERSION.txt ($sourceVersion)."
-          }
-          "RELEASE_VERSION=$tagVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Compile Python sources
-        run: python -m compileall -q wuwa_tappo_companion.py tappo_cdp.py update_checker.py tests
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
-
-      - name: Package source and update archives
+          $v = (Get-Content VERSION.txt -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $v" }
+          "RELEASE_VERSION=$v" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - run: python -m compileall -q wuwa_tappo_companion.py tappo_cdp.py update_checker.py tests
+      - run: python -m unittest discover -s tests -v
+      - name: Package archives
         shell: pwsh
         run: ./scripts/package_release.ps1 -Version $env:RELEASE_VERSION
-
-      - name: Publish GitHub release
+      - name: Publish stable release
         uses: softprops/action-gh-release@v3
         with:
-          name: Wuwa Tappo Companion ${{ github.ref_name }}
+          tag_name: v${{ env.RELEASE_VERSION }}
+          target_commitish: main
+          name: Wuwa Tappo Companion v${{ env.RELEASE_VERSION }}
           generate_release_notes: true
           files: |
-            dist/WuwaTappo_Companion_${{ github.ref_name }}_Source.zip
-            dist/WuwaTappo_Companion_${{ github.ref_name }}_Source.zip.sha256
-            dist/WuwaTappo_Companion_${{ github.ref_name }}_Update.zip
-            dist/WuwaTappo_Companion_${{ github.ref_name }}_Update.zip.sha256
+            dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Source.zip
+            dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Source.zip.sha256
+            dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Update.zip
+            dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Update.zip.sha256
