@@ -11,7 +11,12 @@ import update_checker as updater
 
 class FakeResponse:
     def __init__(self, data):
-        self.data = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+        if isinstance(data, bytes):
+            self.data = data
+        elif isinstance(data, str):
+            self.data = data.encode("utf-8")
+        else:
+            self.data = json.dumps(data).encode("utf-8")
 
     def __enter__(self):
         return self
