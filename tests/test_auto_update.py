@@ -37,6 +37,7 @@ def make_update_zip(version="1.6.7", extra=None):
         "update_checker.py": "# checker",
         "scripts/auto_update.ps1": "Write-Output 'update'",
         "scripts/auto_update_exe.ps1": "Write-Output 'exe update'",
+        "scripts/restart_companion.ps1": "Write-Output 'restart companion'",
         **{f"assets/ui_bundle_parts/{index:02d}.b64": "asset bundle part" for index in range(1, 11)},
     }
     if extra:
