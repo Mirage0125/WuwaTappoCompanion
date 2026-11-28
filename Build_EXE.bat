@@ -3,9 +3,8 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 
-if not exist "fonts\*.ttf" if not exist "fonts\*.otf" if not exist "fonts\*.ttc" (
-  echo NOTE: No local font files found in fonts. The app will use installed fallback fonts.
-)
+if not exist "fonts\ofont.ru_Faberge.ttf" goto missing_fonts
+if not exist "fonts\Lagu Sans Regular.otf" goto missing_fonts
 
 echo This step downloads PyInstaller from PyPI if it is not installed.
 py -3 -m pip install --upgrade pyinstaller
@@ -17,6 +16,12 @@ echo.
 echo Build finished: dist\WuwaTappoCompanion.exe
 pause
 exit /b 0
+
+:missing_fonts
+echo ERROR: Required font files are missing from the fonts folder.
+echo Restore Faberge and Lagu Sans Regular before building the EXE.
+pause
+exit /b 1
 
 :build_failed
 echo.

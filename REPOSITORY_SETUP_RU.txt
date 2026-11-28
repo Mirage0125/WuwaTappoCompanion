@@ -3,7 +3,7 @@
 
 Репозиторий: https://github.com/Mirage0125/WuwaTappoCompanion
 
-Состояние на момент подготовки v1.6.4:
+Состояние на момент подготовки v1.6.5:
 - Репозиторий существует и имеет публичный доступ.
 - Основная ветка называется main.
 - Ветка пока пустая, а Releases API возвращает 404, потому что нет стабильного Release.
@@ -11,20 +11,20 @@
 
 ПЕРВАЯ ПУБЛИКАЦИЯ ИСХОДНИКОВ
 ---------------------------
-1. Распакуй WuwaTappo_Companion_v1.6.4_Repository.zip в постоянную папку.
+1. Распакуй WuwaTappo_Companion_v1.6.5_Repository.zip в постоянную папку.
 2. Открой GitHub Desktop и выбери File -> Add local repository.
-3. Укажи распакованную папку WuwaTappo_Companion_v1.6.4_Repository.
+3. Укажи распакованную папку WuwaTappo_Companion_v1.6.5_Repository.
 4. Убедись, что выбранная ветка main.
 5. В настройке удалённого репозитория используй:
    https://github.com/Mirage0125/WuwaTappoCompanion.git
 6. Нажми Publish/Push, чтобы отправить первый коммит в уже созданный репозиторий.
 7. Убедись, что файлы видны на странице Code.
 
-ПЕРВЫЙ РЕЛИЗ v1.6.4
+ПЕРВЫЙ РЕЛИЗ v1.6.5
 -------------------
 1. На странице репозитория открой Releases -> Draft a new release.
-2. В поле Choose a tag введи v1.6.4 и создай новый тег от main.
-3. Название: Wuwa Tappo Companion v1.6.4.
+2. В поле Choose a tag введи v1.6.5 и создай новый тег от main.
+3. Название: Wuwa Tappo Companion v1.6.5.
 4. Опубликуй релиз.
 5. GitHub Actions запустит тесты, соберёт ZIP исходников и ZIP обновления, затем
    прикрепит их SHA-256 контрольные суммы к Release.
