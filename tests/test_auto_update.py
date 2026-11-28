@@ -165,6 +165,62 @@ class AutomaticUpdateTests(unittest.TestCase):
                     opener=self.make_opener(archive, checksum),
                 )
 
+    def test_download_verifies_complete_windows_exe_and_sha256(self):
+        import hashlib
+        version = "1.7.0"
+        tag = "v" + version
+        name = f"WuwaTappo_Companion_v{version}_Windows_x64.exe"
+        checksum_name = name + ".sha256"
+        executable = b"MZ" + (b"\x00" * (1024 * 1024))
+        checksum = f"{hashlib.sha256(executable).hexdigest()}  {name}\n"
+
+        release = updater.LatestRelease(
+            tag_name=tag,
+            version=version,
+            name="Wuwa Tappo Companion " + version,
+            url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/tag/{tag}",
+            repository="Mirage0125/WuwaTappoCompanion",
+            exe_asset_name=name,
+            exe_url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{name}",
+            exe_checksum_asset_name=checksum_name,
+            exe_checksum_url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{checksum_name}",
+        )
+
+        def opener(request, timeout):
+            if request.full_url.endswith(".sha256"):
+                return FakeResponse(checksum)
+            if request.full_url.endswith(".exe"):
+                return FakeResponse(executable)
+            self.fail("Unexpected URL: " + request.full_url)
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / name
+            result = updater.download_exe_update(release, target, opener=opener)
+            self.assertEqual(result, target.resolve())
+            self.assertEqual(result.read_bytes(), executable)
+
+    def test_exe_download_rejects_a_checksum_mismatch(self):
+        import hashlib
+        version = "1.7.0"
+        tag = "v" + version
+        name = f"WuwaTappo_Companion_v{version}_Windows_x64.exe"
+        checksum_name = name + ".sha256"
+        executable = b"MZ" + (b"\x00" * (1024 * 1024))
+        release = updater.LatestRelease(
+            tag_name=tag, version=version, name="Wuwa Tappo Companion",
+            url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/tag/{tag}",
+            repository="Mirage0125/WuwaTappoCompanion",
+            exe_asset_name=name,
+            exe_url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{name}",
+            exe_checksum_asset_name=checksum_name,
+            exe_checksum_url=f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{checksum_name}",
+        )
+        def opener(request, timeout):
+            return FakeResponse(("0" * 64) + "  " + name) if request.full_url.endswith(".sha256") else FakeResponse(executable)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                updater.download_exe_update(release, Path(folder) / name, opener=opener)
+
     def test_download_rejects_non_github_asset_urls(self):
         release = release_for("1.6.7")
         release = updater.LatestRelease(
