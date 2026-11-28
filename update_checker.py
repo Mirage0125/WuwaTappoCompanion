@@ -280,6 +280,17 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             "localization.py",
             "update_checker.py",
             "scripts/auto_update.ps1",
+            "scripts/auto_update_exe.ps1",
+            "assets/ui_bundle_parts/01.b64",
+            "assets/ui_bundle_parts/02.b64",
+            "assets/ui_bundle_parts/03.b64",
+            "assets/ui_bundle_parts/04.b64",
+            "assets/ui_bundle_parts/05.b64",
+            "assets/ui_bundle_parts/06.b64",
+            "assets/ui_bundle_parts/07.b64",
+            "assets/ui_bundle_parts/08.b64",
+            "assets/ui_bundle_parts/09.b64",
+            "assets/ui_bundle_parts/10.b64",
         }
         missing = sorted(required - names)
         if missing:
