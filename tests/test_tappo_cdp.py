@@ -164,6 +164,34 @@ class TappoCDPTests(unittest.TestCase):
         self.assertIsNone(state)
         self.assertIn("кнопкой в Companion", error)
 
+    def test_connection_status_distinguishes_idle_unmanaged_and_connected_states(self):
+        self.assertIn("не запущен", tappo_cdp.format_connection_status(
+            process_running=False, managed=False, connected=False
+        ))
+        self.assertIn("вне Companion", tappo_cdp.format_connection_status(
+            process_running=True, managed=False, connected=False
+        ))
+        self.assertIn("Подключено к Tappo", tappo_cdp.format_connection_status(
+            process_running=True, managed=True, connected=True
+        ))
+
+    def test_connection_status_exposes_retry_count_and_actual_failure_reason(self):
+        status = tappo_cdp.format_connection_status(
+            process_running=True,
+            managed=True,
+            connected=False,
+            attempts=3,
+            error="CDP endpoint timed out",
+        )
+        self.assertIn("повторная попытка 3", status)
+        self.assertIn("CDP endpoint timed out", status)
+
+    def test_connection_status_can_announce_recovery(self):
+        status = tappo_cdp.format_connection_status(
+            process_running=True, managed=True, connected=True, recovered=True
+        )
+        self.assertIn("Связь восстановлена", status)
+
     def test_nonstandard_webview_origin_is_accepted_as_candidate_then_app_is_verified(self):
         server = _FakeCDPServer(("127.0.0.1", 0), _FakeCDPHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

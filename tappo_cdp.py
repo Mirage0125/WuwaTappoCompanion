@@ -695,6 +695,33 @@ class TappoSession:
         self.ws = None
 
 
+def format_connection_status(
+    *,
+    process_running: bool,
+    managed: bool,
+    connected: bool,
+    attempts: int = 0,
+    error: Optional[str] = None,
+    recovered: bool = False,
+) -> str:
+    """Describe the current Tappo CDP connection without hiding the failure reason."""
+    if connected:
+        prefix = "Связь восстановлена" if recovered else "Подключено к Tappo"
+        return prefix + " · канал Companion активен"
+    if not process_running:
+        return "Tappo не запущен · ожидание запуска"
+    if not managed:
+        return "Tappo запущен вне Companion · перезапусти его кнопкой в Companion"
+
+    attempt = max(1, int(attempts))
+    reason = "причина не определена"
+    if isinstance(error, str) and error.strip():
+        reason = " ".join(error.split())[:150]
+    if attempt == 1:
+        return f"Подключение к Tappo · попытка {attempt} · {reason}"
+    return f"Связь не установлена · повторная попытка {attempt} · {reason}"
+
+
 def find_tappo_state(port: Optional[int] = None, timeout: float = 1.6) -> tuple[Optional[int], Optional[dict], Optional[str]]:
     """Connect only to the temporary port assigned to this Companion launch.
 
