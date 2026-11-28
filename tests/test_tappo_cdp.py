@@ -185,6 +185,11 @@ class TappoCDPTests(unittest.TestCase):
         )
         self.assertIn("повторная попытка 3", status)
         self.assertIn("CDP endpoint timed out", status)
+        lost = tappo_cdp.format_connection_status(
+            process_running=True, managed=True, connected=False,
+            attempts=1, error="connection reset", recovered=True,
+        )
+        self.assertIn("Связь потеряна", lost)
 
     def test_connection_status_can_announce_recovery(self):
         status = tappo_cdp.format_connection_status(

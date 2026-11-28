@@ -2699,8 +2699,8 @@ class CompanionApp:
         if state is None:
             # A stale idle update may already be queued when the user presses Launch.
             if (self.launch_feedback_active and isinstance(error, str) and
-                    (error.startswith("Ожидание Wuwa Tappo") or
-                     error.startswith("Tappo запущен обычным способом"))):
+                    (error.startswith("Tappo не запущен") or
+                     error.startswith("Tappo запущен вне Companion"))):
                 return
             self.cdp_state = None
             self.cdp_port = None

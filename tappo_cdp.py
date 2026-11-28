@@ -717,9 +717,11 @@ def format_connection_status(
     reason = "причина не определена"
     if isinstance(error, str) and error.strip():
         reason = " ".join(error.split())[:150]
+    if recovered:
+        return f"Связь потеряна · повторная попытка {attempt} · {reason}"
     if attempt == 1:
         return f"Подключение к Tappo · попытка {attempt} · {reason}"
-    return f"Связь не установлена · повторная попытка {attempt} · {reason}"
+    return f"Подключение не установлено · повторная попытка {attempt} · {reason}"
 
 
 def find_tappo_state(port: Optional[int] = None, timeout: float = 1.6) -> tuple[Optional[int], Optional[dict], Optional[str]]:
