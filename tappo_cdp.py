@@ -591,7 +591,7 @@ def chest_open_confirmation(
     minimum_balance: int = 1000,
 ) -> Optional[str]:
     """Return evidence that Tappo accepted a chest opening, never mere dispatch."""
-    if chest_state in {"countdown", "waiting-button", "profile-countdown"}:
+    if isinstance(chest_state, str) and chest_state in {"countdown", "waiting-button", "profile-countdown"}:
         return "таймер сундука обновлён"
     valid_before = (
         isinstance(consumed_before, int) and not isinstance(consumed_before, bool)
