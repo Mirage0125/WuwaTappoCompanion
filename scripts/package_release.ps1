@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $sourceItems = @(
     'assets', 'fonts', 'tests', 'scripts',
+    'icon.png', 'icon.ico',
     'wuwa_tappo_companion.py', 'tappo_cdp.py', 'localization.py', 'update_checker.py',
     'VERSION.txt', 'README_RU.txt', 'CHANGELOG_RU.txt',
     'THIRD_PARTY_NOTICES.txt', 'PATCH_INSTRUCTIONS_RU.txt',
@@ -29,18 +30,22 @@ foreach ($item in $sourceItems) {
     }
 }
 
+if (-not (Test-Path -LiteralPath (Join-Path $root 'icon.png')) -or -not (Test-Path -LiteralPath (Join-Path $root 'icon.ico'))) {
+    throw 'The application icon files icon.png and icon.ico are required for release packaging.'
+}
+
 $sourceZip = Join-Path $dist "WuwaTappo_Companion_v$Version`_Source.zip"
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $sourceZip -CompressionLevel Optimal
 
 $patchStage = Join-Path $dist "WuwaTappo_Companion_v$Version`_Update"
 New-Item -ItemType Directory -Path $patchStage -Force | Out-Null
 $patchItems = @(
-    'assets', 'fonts',
+    'assets', 'fonts', 'icon.png', 'icon.ico',
     'wuwa_tappo_companion.py', 'tappo_cdp.py', 'localization.py', 'update_checker.py', 'VERSION.txt',
     'README_RU.txt', 'README.md', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
     'tests/test_ui_preferences.py', 'tests/test_elevation_helpers.py',
-    'tests/test_font_bundle.py', 'tests/test_auto_update.py',
+    'tests/test_font_bundle.py', 'tests/test_auto_update.py', 'tests/test_app_icon.py',
     'scripts/auto_update.ps1', 'scripts/auto_update_exe.ps1',
     'Build_EXE.bat', 'scripts/package_release.ps1'
 )

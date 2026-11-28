@@ -2,7 +2,8 @@ name: Build release archives
 on:
   push:
     branches: [main]
-    paths: ['VERSION.txt', '.github/workflows/release.yml']
+    # Publishing is tied to an explicit version bump, not workflow maintenance.
+    paths: ['VERSION.txt']
   workflow_dispatch:
 permissions:
   contents: write
@@ -43,7 +44,8 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pyinstaller
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name WuwaTappoCompanion --distpath dist/exe --workpath build/exe --add-data "Launch_Tappo_Elevated.ps1;." --add-data "Cleanup_Legacy_CDP.ps1;." --add-data "assets;assets" --add-data "fonts;fonts" --add-data "scripts;scripts" wuwa_tappo_companion.py
+          if (!(Test-Path -LiteralPath "icon.ico")) { throw "Required application icon icon.ico is missing." }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name WuwaTappoCompanion --icon=icon.ico --distpath dist/exe --workpath build/exe --add-data "icon.ico;." --add-data "Launch_Tappo_Elevated.ps1;." --add-data "Cleanup_Legacy_CDP.ps1;." --add-data "assets;assets" --add-data "fonts;fonts" --add-data "scripts;scripts" wuwa_tappo_companion.py
           if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
           $version = $env:RELEASE_VERSION
           $exe = "dist/WuwaTappo_Companion_v$($version)_Windows_x64.exe"
