@@ -12,10 +12,10 @@ permissions:
 
 jobs:
   unit-tests:
-    # A release commit briefly contains a staged source patch rather than the
-    # final expanded files. The release workflow applies it and pushes a second
-    # commit; run this independent workflow on that complete source commit.
-    if: ${{ hashFiles('.github/patches/v*.parts/*.b64') == '' }}
+    # The release staging commit updates VERSION.txt before the source patch is
+    # expanded. The release workflow pushes the complete source in a second commit;
+    # unit tests run on that commit, not on the temporary staging state.
+    if: ${{ !contains(github.event.head_commit.message, 'Prepare Wuwa Tappo Companion v') }}
     runs-on: windows-latest
     steps:
       - name: Checkout
