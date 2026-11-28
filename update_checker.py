@@ -14,6 +14,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 _VERSION_PATTERN = re.compile(r"^[vV]?(\d+(?:\.\d+){1,3})$")
+_TEST_RELEASE_PATTERN = re.compile(r"^(?:test|тест|beta|preview)\b", re.IGNORECASE)
 _REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
@@ -120,6 +121,10 @@ def fetch_latest_release(
     version = tag_name[1:] if tag_name[:1].lower() == "v" else tag_name
     parse_version(version)
     title = str(payload.get("name") or tag_name).strip() or tag_name
+    if _TEST_RELEASE_PATTERN.match(title):
+        raise RuntimeError(
+            f"Тестовый релиз «{title}» пропущен: он не должен устанавливаться автоматически."
+        )
 
     update_name = f"WuwaTappo_Companion_v{version}_Update.zip"
     checksum_name = update_name + ".sha256"
@@ -243,6 +248,7 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
         required = {
             "VERSION.txt",
             "wuwa_tappo_companion.py",
+            "tappo_cdp.py",
             "update_checker.py",
             "scripts/auto_update.ps1",
         }

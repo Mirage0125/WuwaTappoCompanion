@@ -1363,7 +1363,8 @@ class CompanionApp:
         self.require_tappo_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=False)
         self.auto_farm_on_start_var = tk.BooleanVar(value=False)
-        self.auto_install_updates_var = tk.BooleanVar(value=True)
+        # Old releases defaulted to silent installation. Require a fresh, explicit opt-in.
+        self.auto_install_updates_var = tk.BooleanVar(value=False)
         self.language_var = tk.StringVar(value="Русский")
         self.ui_scale = 1.0
         self._auto_scale_after_id = None
@@ -1381,6 +1382,9 @@ class CompanionApp:
         self._pending_update_archive: Optional[Path] = None
         self._update_download_busy = False
         self._update_install_started = False
+        self._update_installer_process: Optional[subprocess.Popen] = None
+        self._update_installer_ready_path: Optional[Path] = None
+        self._update_installer_started_at: Optional[float] = None
 
         self._load_settings()
         self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
@@ -2248,7 +2252,7 @@ class CompanionApp:
 
         auto_update_row = self._setting_row(
             page, "Автоматически устанавливать обновления",
-            "Скачивает новый релиз и устанавливает его после остановки автофарма и закрытия Wuwa Tappo.",
+            "По умолчанию Companion только проверяет обновления. Автоустановка включается вручную и требует подтверждённого запуска установщика.",
             right_control_width=136,
         )
         self.auto_install_updates_switch = self._make_switch(
@@ -2816,7 +2820,7 @@ class CompanionApp:
             return
         if newer:
             self.update_check_status_var.set(f"Доступна версия {latest.version}")
-            self._handle_new_release(latest)
+            self._handle_new_release(latest, user_requested=True)
         else:
             self.update_check_status_var.set(f"Обновлений нет · последняя {latest.version}")
             write_launch_log(f"Ручная проверка GitHub: установлена последняя версия {VERSION}")
@@ -2855,18 +2859,31 @@ class CompanionApp:
             # The user may close the window while the request is in flight.
             return
 
-    def _handle_new_release(self, release: LatestRelease) -> None:
-        """Queue a verified automatic download, or retain the manual release offer."""
+    def _handle_new_release(self, release: LatestRelease, *, user_requested: bool = False) -> None:
+        """Handle a stable release without interrupting startup or silently replacing the app."""
         if self.closing:
             return
         self._pending_update_release = release
         write_launch_log(
             f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
         )
+        if getattr(sys, "frozen", False):
+            self.update_check_status_var.set(
+                "Для EXE нужна полная новая сборка · Update.zip не устанавливается в EXE"
+            )
+            write_launch_log("Автообновление пропущено: текущая установка собрана в EXE")
+            if user_requested:
+                self._show_update_offer(release)
+            return
         if self.auto_install_updates_var.get():
             self._download_update_release(release)
-        else:
+        elif user_requested:
             self._show_update_offer(release)
+        else:
+            self.update_check_status_var.set(
+                f"Доступна версия {release.version} · автоустановка выключена"
+            )
+            write_launch_log("Автоустановка выключена; Companion оставлен открытым")
 
     def _on_auto_update_setting_change(self) -> None:
         self._save_settings()
@@ -2876,9 +2893,9 @@ class CompanionApp:
             elif self._pending_update_release is not None:
                 self._download_update_release(self._pending_update_release)
             else:
-                self.update_check_status_var.set("Автоустановка включена · проверка при запуске")
+                self.update_check_status_var.set("Автоустановка включена · будет установлено только проверенное стабильное обновление")
         else:
-            self.update_check_status_var.set("Автоустановка обновлений выключена")
+            self.update_check_status_var.set("Автоустановка обновлений выключена · Companion не будет закрываться для установки")
             write_launch_log("Автоматическая установка обновлений выключена пользователем")
 
     def _download_update_release(self, release: LatestRelease) -> None:
@@ -2952,6 +2969,12 @@ class CompanionApp:
             or not self._pending_update_archive.is_file()
         ):
             return
+        if getattr(sys, "frozen", False):
+            self.update_check_status_var.set(
+                "Автоустановка Update.zip отключена для EXE-сборки · требуется полный EXE-релиз"
+            )
+            write_launch_log("Установка Update.zip отменена: frozen/EXE-сборка не поддерживает замену исходных файлов")
+            return
         if (
             self.running
             or self.tappo_running
@@ -2979,7 +3002,8 @@ class CompanionApp:
             helper_path = bootstrap_dir / "auto_update.ps1"
             helper_path.write_bytes(helper_bytes)
             backup_root = settings_path().parent / "update-backups"
-            log_path = log_root_path() / "update_installer.log"
+            log_path = launch_log_path()
+            ready_path = bootstrap_dir / "updater.ready"
             arguments = [
                 "powershell.exe",
                 "-NoProfile",
@@ -3006,12 +3030,14 @@ class CompanionApp:
                 str(backup_root),
                 "-LogPath",
                 str(log_path),
+                "-ReadyPath",
+                str(ready_path),
             ]
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                 subprocess, "DETACHED_PROCESS", 0
             )
             self._save_settings()
-            subprocess.Popen(
+            installer_process = subprocess.Popen(
                 arguments,
                 cwd=str(install_root),
                 stdin=subprocess.DEVNULL,
@@ -3021,17 +3047,100 @@ class CompanionApp:
                 creationflags=creation_flags,
             )
             self._update_install_started = True
+            self._update_installer_process = installer_process
+            self._update_installer_ready_path = ready_path
+            self._update_installer_started_at = time.monotonic()
             self.update_check_status_var.set(
-                f"Устанавливаю v{release.version} · Companion перезапустится автоматически"
+                f"Подтверждаю запуск установщика v{release.version} · Companion пока не закрывается"
             )
             write_launch_log(
                 f"Запущен отдельный PowerShell-установщик v{release.version}; "
-                "Tappo и автофарм остановлены"
+                f"ожидаю подтверждения старта; журнал установщика будет записан сюда: {log_path}"
             )
-            self.root.after(500, self.close)
+            self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
+            if self._update_installer_process is not None:
+                try:
+                    self._update_installer_process.terminate()
+                except Exception:
+                    pass
+            self._update_install_started = False
+            self._update_installer_process = None
+            self._update_installer_ready_path = None
+            self._update_installer_started_at = None
+            self._pending_update_release = None
+            self._pending_update_archive = None
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
             write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
+
+    def _fail_update_installer_start(self, message: str) -> None:
+        """Leave Companion running and stop retry loops when the updater cannot start."""
+        self._update_install_started = False
+        self._update_installer_process = None
+        self._update_installer_ready_path = None
+        self._update_installer_started_at = None
+        self._pending_update_release = None
+        self._pending_update_archive = None
+        self.update_check_status_var.set(message)
+        write_launch_log(message)
+        messagebox.showerror(
+            "Не удалось запустить установщик обновления",
+            message + "\n\nЖурнал: " + str(launch_log_path()),
+            parent=self.root,
+        )
+
+    def _poll_update_installer_start(self) -> None:
+        """Keep Companion open until the detached installer passes its preflight."""
+        if self.closing:
+            return
+        process = self._update_installer_process
+        ready_path = self._update_installer_ready_path
+        started_at = self._update_installer_started_at
+        if process is None or ready_path is None or started_at is None:
+            return
+
+        exit_code = process.poll()
+        if exit_code is not None:
+            self._fail_update_installer_start(
+                f"Установщик обновления завершился до подтверждения запуска (код {exit_code}). Companion оставлен открытым."
+            )
+            return
+
+        if ready_path.is_file():
+            # Give preflight a short second window to catch early script errors.
+            self.root.after(500, self._confirm_update_installer_ready, process)
+            return
+
+        if time.monotonic() - started_at >= 15.0:
+            try:
+                process.terminate()
+                process.wait(timeout=2.0)
+            except Exception:
+                pass
+            self._fail_update_installer_start(
+                "PowerShell-установщик не подтвердил запуск за 15 секунд. Companion не закрыт, файлы не должны изменяться."
+            )
+            return
+
+        self.root.after(150, self._poll_update_installer_start)
+
+    def _confirm_update_installer_ready(self, process: subprocess.Popen) -> None:
+        """Recheck the updater process after the readiness marker before closing the UI."""
+        if self.closing or process is not self._update_installer_process:
+            return
+        exit_code = process.poll()
+        if exit_code is not None:
+            self._fail_update_installer_start(
+                f"Установщик обновления завершился во время проверки готовности (код {exit_code}). Companion оставлен открытым."
+            )
+            return
+        write_launch_log(
+            "PowerShell-установщик прошёл предварительную проверку; закрываю Companion для безопасной замены файлов"
+        )
+        self._update_installer_process = None
+        self._update_installer_ready_path = None
+        self._update_installer_started_at = None
+        self.root.after(300, self.close)
 
     def _show_update_offer(self, release: LatestRelease) -> None:
         """Offer the GitHub release page when automatic installation is disabled."""
@@ -3432,7 +3541,8 @@ class CompanionApp:
             self.interval_var.set(str(interval))
             self.require_tappo_var.set(bool(data.get("require_tappo", True)))
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
-            self.auto_install_updates_var.set(bool(data.get("auto_install_updates", True)))
+            # Do not inherit the old silent-install default. Only a fresh explicit opt-in counts.
+            self.auto_install_updates_var.set(data.get("auto_install_updates_opt_in") is True)
             self.language_var.set("Русский")
             saved_key = str(data.get("hotkey_key", "End"))
             try:
@@ -3501,6 +3611,7 @@ class CompanionApp:
                 "tappo_exe_path": self.tappo_exe_path,
                 "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
                 "auto_install_updates": bool(self.auto_install_updates_var.get()),
+                "auto_install_updates_opt_in": bool(self.auto_install_updates_var.get()),
                 "language": "ru",
                 # Keep the legacy config key fixed to light for older builds/tools.
                 "theme": "Основная белая тема",

@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)][string]$RestartPython,
     [Parameter(Mandatory = $true)][string]$RestartScript,
     [Parameter(Mandatory = $true)][string]$BackupRoot,
-    [Parameter(Mandatory = $true)][string]$LogPath
+    [Parameter(Mandatory = $true)][string]$LogPath,
+    [Parameter(Mandatory = $true)][string]$ReadyPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,8 @@ $restartProcess = $null
 $resultCode = 0
 
 try {
+    Write-UpdateLog "PowerShell installer started; PID=$PID"
+
     $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
     $ArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
     $RestartPython = [System.IO.Path]::GetFullPath($RestartPython)
@@ -42,6 +45,12 @@ try {
     if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { throw "Архив обновления не найден: $ArchivePath" }
     if (-not (Test-Path -LiteralPath $RestartPython -PathType Leaf)) { throw "Интерпретатор Python не найден: $RestartPython" }
     if (-not (Test-Path -LiteralPath $RestartScript -PathType Leaf)) { throw "Файл запуска Companion не найден: $RestartScript" }
+
+    # Signal readiness only after the installer has validated every launch path.
+    $readyParent = Split-Path -Parent $ReadyPath
+    if ($readyParent) { New-Item -ItemType Directory -Path $readyParent -Force | Out-Null }
+    [System.IO.File]::WriteAllText($ReadyPath, "ready", [System.Text.Encoding]::UTF8)
+    Write-UpdateLog "Installer preflight passed; waiting for Companion shutdown"
 
     Write-UpdateLog "Ожидаю завершения Companion PID=$ParentProcessId"
     $deadline = (Get-Date).AddSeconds(180)
@@ -73,9 +82,11 @@ try {
     Expand-Archive -LiteralPath $ArchivePath -DestinationPath $stage -Force
     $versionFile = Join-Path $stage 'VERSION.txt'
     $newEntry = Join-Path $stage 'wuwa_tappo_companion.py'
+    $newCdp = Join-Path $stage 'tappo_cdp.py'
     $newUpdater = Join-Path $stage 'scripts\auto_update.ps1'
     if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newEntry -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $newCdp -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newUpdater -PathType Leaf)) {
         throw 'Архив не содержит обязательные файлы Companion.'
     }

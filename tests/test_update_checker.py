@@ -84,6 +84,18 @@ class UpdateCheckerTests(unittest.TestCase):
         self.assertEqual(seen["headers"].get("X-github-api-version"), "2026-03-10")
         self.assertEqual(seen["headers"].get("X-github-api-version"), "2026-03-10")
 
+    def test_test_named_release_is_rejected_even_when_github_marks_it_stable(self):
+        opener, _ = self.make_opener({
+            "tag_name": "v1.6.7.1",
+            "name": "TEST — Wuwa Tappo Companion v1.6.7.1",
+            "draft": False,
+            "prerelease": False,
+        })
+        with self.assertRaisesRegex(RuntimeError, "Тестовый релиз"):
+            updater.fetch_latest_release(
+                "Mirage0125/WuwaTappoCompanion", opener=opener
+            )
+
     def test_returns_update_only_when_github_version_is_newer(self):
         opener, _ = self.make_opener({"tag_name": "v1.6.2", "draft": False, "prerelease": False})
         self.assertIsNone(updater.check_for_update("1.6.2", "Mirage0125/WuwaTappoCompanion", opener=opener))
