@@ -4170,25 +4170,27 @@ class CompanionApp:
                 kernel32.SetThreadExecutionState(ES_CONTINUOUS)
 
     def _auto_chest_loop(self) -> None:
-        """Open only Tappo's own ready chest buttons after a fresh balance check."""
+        """Collect ready native chests and report each confirmed stage."""
         attempts = {"lower": 0, "upper": 0}
         last_attempt = {"lower": 0.0, "upper": 0.0}
         pending = {}
         ready_since = {"lower": None, "upper": None}
+        observed_state = {"lower": None, "upper": None}
+        paused_sides = set()
+        awaiting_reset = set()
         last_status = ""
 
-        def report(message: str) -> None:
+        def report(message: str, *, log_event: bool = False) -> None:
             nonlocal last_status
+            if log_event:
+                write_launch_log("Автосбор: " + message)
             if message != last_status:
                 last_status = message
-                lowered = message.casefold()
-                if "ошибка" in lowered or "отклонил попытку" in lowered:
-                    write_launch_log("Автосбор: " + message)
                 self._queue_chest_status(message)
 
         while not self.stop_event.is_set():
-            # CDP talks to the original WebView2 directly. The overlay does not
-            # need to own the foreground window for state reads or chest actions.
+            # CDP talks to Tappo's own WebView2; no window focus or cursor movement
+            # is required for either observation or the native reward-button click.
             try:
                 port, state, error = tappo_cdp.find_tappo_state(self.launch_cdp_port)
             except Exception as exc:
@@ -4211,115 +4213,295 @@ class CompanionApp:
             balance = state.get("balance")
             consumed = state.get("consumed_clicks")
             now = time.monotonic()
-            opened_this_pass = False
+            attempted_this_pass = False
             confirmed_this_pass = False
             ready_sides = []
-            pending_waiting = False
+            pending_waiting_side = None
 
-            # Never dispatch a second chest click while the previous one is still
-            # awaiting confirmation. This avoids overlapping reward requests.
+            # Never overlap reward requests. A sent click is not success until a
+            # timer transition or the matching consumed-click counter confirms it.
             for pending_side, pending_info in list(pending.items()):
-                pending_chest = state.get(f"{pending_side}_chest") or {}
-                pending_state = pending_chest.get("state")
-                confirmed = pending_state in {"countdown", "waiting-button"}
-                if (not confirmed and isinstance(consumed, int) and
-                        isinstance(pending_info.get("consumed"), int) and
-                        consumed >= pending_info["consumed"] + CHEST_CLICK_COST):
-                    confirmed = True
-                if confirmed:
+                chest_value = state.get(f"{pending_side}_chest")
+                pending_chest = chest_value if isinstance(chest_value, dict) else {}
+                confirmation = tappo_cdp.chest_open_confirmation(
+                    pending_chest.get("state"),
+                    pending_info.get("consumed"),
+                    consumed,
+                    CHEST_CLICK_COST,
+                )
+                if confirmation:
                     pending.pop(pending_side, None)
                     attempts[pending_side] = 0
                     last_attempt[pending_side] = 0.0
-                    report(f"{self._side_title(pending_side)} открыт · Tappo подтвердил перезапуск таймера")
+                    paused_sides.discard(pending_side)
+                    if pending_chest.get("state") == "ready":
+                        # The global consumed counter is evidence of a spend, but
+                        # this slot must still leave READY before another click.
+                        awaiting_reset.add(pending_side)
+                    report(
+                        tappo_cdp.format_chest_collection_status(
+                            pending_side, "success", detail=confirmation
+                        ),
+                        log_event=True,
+                    )
                     confirmed_this_pass = True
                 elif now - pending_info["at"] < CHEST_CONFIRM_SECONDS:
-                    pending_waiting = True
+                    pending_waiting_side = pending_side
                 else:
-                    # No confirmation: the 10-second per-slot retry lock has
-                    # elapsed, so the same still-ready slot may be tried again.
                     pending.pop(pending_side, None)
+                    attempt_number = int(pending_info.get("attempt", attempts[pending_side]))
+                    if attempt_number >= CHEST_MAX_ATTEMPTS:
+                        paused_sides.add(pending_side)
+                        report(
+                            tappo_cdp.format_chest_collection_status(
+                                pending_side,
+                                "error",
+                                attempt=attempt_number,
+                                maximum=CHEST_MAX_ATTEMPTS,
+                                detail="Tappo не подтвердил открытие за отведённое время",
+                            ),
+                            log_event=True,
+                        )
+                        report(
+                            tappo_cdp.format_chest_collection_status(
+                                pending_side, "paused", maximum=CHEST_MAX_ATTEMPTS
+                            ),
+                            log_event=True,
+                        )
+                    else:
+                        report(
+                            tappo_cdp.format_chest_collection_status(
+                                pending_side,
+                                "retry",
+                                attempt=attempt_number + 1,
+                                maximum=CHEST_MAX_ATTEMPTS,
+                                detail="подтверждение не получено",
+                            ),
+                            log_event=True,
+                        )
 
             if confirmed_this_pass:
                 self.stop_event.wait(AFK_POLL_SECONDS)
                 continue
-            if pending_waiting:
-                report("Проверяю, принял ли Tappo открытие сундука")
+            if pending_waiting_side is not None:
+                report(
+                    tappo_cdp.format_chest_collection_status(
+                        pending_waiting_side, "confirming"
+                    )
+                )
                 self.stop_event.wait(AFK_POLL_SECONDS)
                 continue
 
+            # Surface discovery and readiness transitions separately from the
+            # click itself. Profile estimates never authorize a click.
             for side in ("lower", "upper"):
-                chest = state.get(f"{side}_chest") or {}
+                chest_value = state.get(f"{side}_chest")
+                chest = chest_value if isinstance(chest_value, dict) else {}
                 chest_state = chest.get("state")
+                if not isinstance(chest_state, str):
+                    chest_state = "hidden"
+
+                previous_state = observed_state[side]
+                if chest_state != previous_state:
+                    observed_state[side] = chest_state
+                    if chest_state in {
+                        "countdown", "profile-countdown", "profile-ready-hint",
+                        "waiting-button", "ready", "disabled",
+                    }:
+                        if previous_state in {None, "hidden"}:
+                            report(
+                                tappo_cdp.format_chest_collection_status(side, "detected"),
+                                log_event=True,
+                            )
+                        if chest_state in {"countdown", "profile-countdown"}:
+                            report(
+                                tappo_cdp.format_chest_collection_status(side, "waiting"),
+                                log_event=True,
+                            )
+                        elif chest_state in {"profile-ready-hint", "waiting-button"}:
+                            report(
+                                tappo_cdp.format_chest_collection_status(side, "timer_elapsed"),
+                                log_event=True,
+                            )
+                        elif chest_state == "ready":
+                            report(
+                                tappo_cdp.format_chest_collection_status(side, "ready"),
+                                log_event=True,
+                            )
+                        elif chest_state == "disabled":
+                            report(
+                                f"Кнопка {self._side_title(side)} заблокирована · жду обновления состояния Tappo",
+                                log_event=True,
+                            )
+
                 if chest_state == "ready":
                     ready_sides.append(side)
                     if ready_since[side] is None:
                         ready_since[side] = now
                 else:
                     ready_since[side] = None
-
-                if chest_state != "ready":
-                    if chest_state in {"countdown", "waiting-button"}:
+                    if chest_state in {"countdown", "waiting-button", "profile-countdown"}:
                         attempts[side] = 0
                         last_attempt[side] = 0.0
-                    continue
+                        paused_sides.discard(side)
+                    awaiting_reset.discard(side)
 
-                if ready_since[side] is None or now - ready_since[side] < CHEST_READY_GRACE_SECONDS:
-                    report(f"{self._side_title(side)} готов · жду подтверждения Tappo")
+            # At most one collection request may be dispatched in each pass.
+            for side in ("lower", "upper"):
+                chest_value = state.get(f"{side}_chest")
+                chest = chest_value if isinstance(chest_value, dict) else {}
+                if chest.get("state") != "ready":
                     continue
-                if attempts[side] >= CHEST_MAX_ATTEMPTS:
+                if side in awaiting_reset:
+                    report(
+                        f"{self._side_title(side).capitalize()} · Tappo списал клики, жду обновления таймера"
+                    )
+                    continue
+                if ready_since[side] is None or now - ready_since[side] < CHEST_READY_GRACE_SECONDS:
+                    continue
+                if attempts[side] >= CHEST_MAX_ATTEMPTS or side in paused_sides:
+                    if side not in paused_sides:
+                        paused_sides.add(side)
+                        report(
+                            tappo_cdp.format_chest_collection_status(
+                                side, "paused", maximum=CHEST_MAX_ATTEMPTS
+                            ),
+                            log_event=True,
+                        )
                     continue
                 if now - last_attempt[side] < CHEST_RETRY_SECONDS:
                     continue
                 if not isinstance(balance, int) or isinstance(balance, bool):
-                    report("Сундук готов · не удалось прочитать баланс кликов")
+                    report("Готовый сундук · Tappo пока не отдал баланс кликов")
                     continue
                 if balance < CHEST_CLICK_COST:
                     if self.active_mode == MODE_FARM_ONLY:
-                        report(f"Сундук готов · баланс ниже {CHEST_CLICK_COST:,}; жду пополнения".replace(",", " "))
+                        report(
+                            f"{self._side_title(side).capitalize()} готов · баланс ниже "
+                            f"{CHEST_CLICK_COST:,}; жду пополнения".replace(",", " ")
+                        )
                     else:
-                        report(f"Сундук готов · коплю клики: нужно {CHEST_CLICK_COST:,}".replace(",", " "))
+                        report(
+                            f"{self._side_title(side).capitalize()} готов · коплю клики: "
+                            f"нужно {CHEST_CLICK_COST:,}".replace(",", " ")
+                        )
                     continue
 
+                attempt_number = attempts[side] + 1
+                report(
+                    tappo_cdp.format_chest_collection_status(
+                        side, "attempt",
+                        attempt=attempt_number,
+                        maximum=CHEST_MAX_ATTEMPTS,
+                    ),
+                    log_event=True,
+                )
                 try:
-                    result = tappo_cdp.click_ready_chest(port, CHEST_DOM_SIDE[side], CHEST_CLICK_COST)
+                    result = tappo_cdp.click_ready_chest(
+                        port, CHEST_DOM_SIDE[side], CHEST_CLICK_COST
+                    )
                 except Exception as exc:
-                    report("Автосбор: ошибка подключения к Tappo · " + str(exc)[:100])
-                    continue
+                    # A CDP timeout may occur after the page received the click.
+                    # Wait for evidence before deciding whether another click is safe.
+                    attempts[side] = attempt_number
+                    last_attempt[side] = now
+                    pending[side] = {
+                        "at": now,
+                        "consumed": consumed,
+                        "attempt": attempt_number,
+                        "uncertain": True,
+                    }
+                    report(
+                        tappo_cdp.format_chest_collection_status(
+                            side,
+                            "error",
+                            attempt=attempt_number,
+                            maximum=CHEST_MAX_ATTEMPTS,
+                            detail=("ошибка связи: " + " ".join(str(exc).split())[:70]
+                                    + "; проверяю, не принял ли Tappo нажатие"),
+                        ),
+                        log_event=True,
+                    )
+                    attempted_this_pass = True
+                    break
 
                 result_status = result.get("status")
                 if result_status == "clicked":
-                    attempts[side] += 1
+                    attempts[side] = attempt_number
                     last_attempt[side] = now
-                    pending[side] = {"at": now, "consumed": consumed}
-                    report(f"Отправил нажатие: {self._side_title(side)} · проверяю результат ({attempts[side]}/{CHEST_MAX_ATTEMPTS})")
-                    opened_this_pass = True
+                    pending[side] = {
+                        "at": now,
+                        "consumed": consumed,
+                        "attempt": attempt_number,
+                        "uncertain": False,
+                    }
+                    report(
+                        tappo_cdp.format_chest_collection_status(side, "confirming"),
+                        log_event=True,
+                    )
+                    attempted_this_pass = True
                     break
                 if result_status == "low_balance":
                     actual = result.get("balance")
                     shown = self._format_number(actual)
-                    report(f"Недостаточно кликов для сундука · сейчас {shown}, нужно {CHEST_CLICK_COST}")
+                    report(
+                        f"Недостаточно кликов для {self._side_title(side)} · "
+                        f"сейчас {shown}, нужно {CHEST_CLICK_COST:,}".replace(",", " ")
+                    )
                 elif result_status in {"cooldown", "no_button", "disabled", "button_hidden", "hidden"}:
-                    report(f"Жду штатную кнопку Tappo · {self._side_title(side)}")
+                    # The read snapshot became stale between observation and action.
+                    ready_since[side] = None
+                    report(
+                        f"{self._side_title(side).capitalize()} пока недоступен · "
+                        "повторно проверяю таймер и штатную кнопку Tappo"
+                    )
                 elif result_status == "not_logged_in":
                     report("Автосбор приостановлен · Tappo просит войти в аккаунт")
                 elif result_status == "no_balance":
                     report("Автосбор ждёт, пока Tappo покажет баланс кликов")
-                elif result_status == "page_error":
-                    report("Tappo отклонил попытку · " + str(result.get("error", "ошибка страницы"))[:100])
                 else:
-                    report("Автосбор: кнопка пока недоступна · " + str(result_status or "неизвестное состояние"))
+                    attempts[side] = attempt_number
+                    last_attempt[side] = now
+                    detail = (
+                        str(result.get("error") or "неизвестный ответ Tappo")
+                        if result_status == "page_error"
+                        else f"неожиданный ответ: {result_status or 'пусто'}"
+                    )
+                    report(
+                        tappo_cdp.format_chest_collection_status(
+                            side,
+                            "error",
+                            attempt=attempt_number,
+                            maximum=CHEST_MAX_ATTEMPTS,
+                            detail=detail,
+                        ),
+                        log_event=True,
+                    )
+                    if attempts[side] >= CHEST_MAX_ATTEMPTS:
+                        paused_sides.add(side)
+                        report(
+                            tappo_cdp.format_chest_collection_status(
+                                side, "paused", maximum=CHEST_MAX_ATTEMPTS
+                            ),
+                            log_event=True,
+                        )
+                    attempted_this_pass = True
+                    break
 
-            if opened_this_pass or confirmed_this_pass:
+            if attempted_this_pass:
                 pass
             elif pending:
-                report("Проверяю, принял ли Tappo открытие сундука")
-            elif last_status == "":
-                report("Автосбор включён · ожидаю готовности сундуков")
+                pending_side = next(iter(pending))
+                report(
+                    tappo_cdp.format_chest_collection_status(pending_side, "confirming")
+                )
             elif ready_sides and all(
-                    attempts[side] >= CHEST_MAX_ATTEMPTS for side in ready_sides):
-                report("Автооткрытие приостановлено · Tappo не подтвердил открытие после 5 попыток")
+                attempts[side] >= CHEST_MAX_ATTEMPTS or side in paused_sides
+                for side in ready_sides
+            ):
+                report("Сбор сундуков приостановлен · Tappo не подтвердил открытие после 5 попыток")
             elif not ready_sides:
-                if isinstance(balance, int) and balance < CHEST_CLICK_COST:
+                if isinstance(balance, int) and not isinstance(balance, bool) and balance < CHEST_CLICK_COST:
                     if self.active_mode == MODE_FARM_ONLY:
                         report("Автофарм ждёт баланс 1 000 · автокликер выключен")
                     else:
@@ -4331,7 +4513,7 @@ class CompanionApp:
 
             self.stop_event.wait(AFK_POLL_SECONDS)
 
-        report("Автосбор сундуков остановлен")
+        report("Автосбор сундуков остановлен", log_event=True)
 
     @staticmethod
     def _side_title(side: str) -> str:

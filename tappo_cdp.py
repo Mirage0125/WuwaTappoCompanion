@@ -538,6 +538,83 @@ def chest_click_expression(side: str, minimum_balance: int = 1000) -> str:
     })()""".replace("SIDE_VALUE", side_json).replace("MINIMUM_BALANCE", str(minimum_balance))
 
 
+
+
+def format_chest_collection_status(
+    side: str,
+    phase: str,
+    *,
+    attempt: int = 0,
+    maximum: int = 5,
+    detail: Optional[str] = None,
+) -> str:
+    """Format one explicit stage of the native chest-collection lifecycle."""
+    if side not in {"lower", "upper"}:
+        raise ValueError("side must be 'lower' or 'upper'")
+    if (not isinstance(attempt, int) or isinstance(attempt, bool)
+            or not isinstance(maximum, int) or isinstance(maximum, bool)
+            or maximum < 1):
+        raise ValueError("attempt and maximum must be valid integers")
+
+    title = "нижний сундук" if side == "lower" else "верхний сундук"
+    clean_detail = " ".join(str(detail or "").split())[:120]
+    stages = {
+        "detected": f"Обнаружен {title}",
+        "waiting": f"{title.capitalize()} · ожидание готовности",
+        "timer_elapsed": f"{title.capitalize()} · таймер завершён, ожидаю штатную кнопку Tappo",
+        "ready": f"{title.capitalize()} готов · подтверждаю готовность",
+        "attempt": f"Попытка сбора: {title} · {attempt}/{maximum}",
+        "confirming": f"{title.capitalize()} · нажатие отправлено, ожидаю подтверждения Tappo",
+        "success": f"{title.capitalize()} открыт · Tappo подтвердил сбор",
+        "retry": f"{title.capitalize()} не подтверждён · повторная попытка {attempt}/{maximum}",
+        "paused": f"Сбор {title} приостановлен после {maximum} неудачных попыток",
+    }
+    if phase == "error":
+        message = f"Ошибка сбора: {title}"
+        if clean_detail:
+            message += " · " + clean_detail
+        return f"{message} · попытка {attempt}/{maximum}"
+    if phase not in stages:
+        raise ValueError(f"Unknown chest collection phase: {phase}")
+    message = stages[phase]
+    if phase == "success" and clean_detail:
+        message += " · " + clean_detail
+    elif phase == "retry" and clean_detail:
+        message += " · " + clean_detail
+    return message
+
+
+def chest_open_confirmation(
+    chest_state: object,
+    consumed_before: object,
+    consumed_now: object,
+    minimum_balance: int = 1000,
+) -> Optional[str]:
+    """Return evidence that Tappo accepted a chest opening, never mere dispatch."""
+    if not isinstance(chest_state, str) or chest_state not in {
+        "ready", "countdown", "waiting-button", "profile-countdown"
+    }:
+        return None
+    if chest_state in {"countdown", "waiting-button", "profile-countdown"}:
+        return "таймер сундука обновлён"
+    valid_before = (
+        isinstance(consumed_before, int) and not isinstance(consumed_before, bool)
+        and consumed_before >= 0
+    )
+    valid_now = (
+        isinstance(consumed_now, int) and not isinstance(consumed_now, bool)
+        and consumed_now >= 0
+    )
+    if (
+        valid_before and valid_now
+        and isinstance(minimum_balance, int) and not isinstance(minimum_balance, bool)
+        and minimum_balance > 0
+        and consumed_now >= consumed_before + minimum_balance
+    ):
+        return "Tappo подтвердил расход кликов"
+    return None
+
+
 class TappoSession:
     def __init__(self, port: int, timeout: float = 2.0):
         self.port = int(port)

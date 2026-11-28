@@ -440,6 +440,53 @@ class TappoCDPTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=1)
 
+
+    def test_chest_collection_status_covers_each_lifecycle_stage(self):
+        self.assertEqual(
+            tappo_cdp.format_chest_collection_status("lower", "detected"),
+            "Обнаружен нижний сундук",
+        )
+        self.assertIn("ожидание готовности",
+                      tappo_cdp.format_chest_collection_status("upper", "waiting"))
+        self.assertIn("1/5", tappo_cdp.format_chest_collection_status(
+            "lower", "attempt", attempt=1, maximum=5
+        ))
+        self.assertIn("ожидаю подтверждения Tappo",
+                      tappo_cdp.format_chest_collection_status("upper", "confirming"))
+        self.assertIn("подтвердил сбор", tappo_cdp.format_chest_collection_status(
+            "lower", "success", detail="таймер обновлён"
+        ))
+        self.assertIn("ошибка", tappo_cdp.format_chest_collection_status(
+            "upper", "error", attempt=3, maximum=5, detail="тайм-аут CDP"
+        ).casefold())
+        self.assertIn("приостановлен", tappo_cdp.format_chest_collection_status(
+            "upper", "paused", maximum=5
+        ))
+
+    def test_chest_collection_status_rejects_unknown_side_or_phase(self):
+        with self.assertRaises(ValueError):
+            tappo_cdp.format_chest_collection_status("middle", "ready")
+        with self.assertRaises(ValueError):
+            tappo_cdp.format_chest_collection_status("lower", "unknown")
+
+    def test_chest_open_confirmation_requires_a_real_tappo_signal(self):
+        self.assertEqual(
+            tappo_cdp.chest_open_confirmation("countdown", 100, 100),
+            "таймер сундука обновлён",
+        )
+        self.assertEqual(
+            tappo_cdp.chest_open_confirmation("profile-countdown", 100, 100),
+            "таймер сундука обновлён",
+        )
+        self.assertEqual(
+            tappo_cdp.chest_open_confirmation("ready", 100, 1100),
+            "Tappo подтвердил расход кликов",
+        )
+        self.assertIsNone(tappo_cdp.chest_open_confirmation("ready", 100, 1099))
+        self.assertIsNone(tappo_cdp.chest_open_confirmation("ready", True, 1100))
+        self.assertIsNone(tappo_cdp.chest_open_confirmation([], 100, 1100))
+        self.assertIsNone(tappo_cdp.chest_open_confirmation("hidden", 100, 1100))
+
     def test_cdp_reads_state_from_matching_local_target(self):
         server = _FakeCDPServer(("127.0.0.1", 0), _FakeCDPHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
