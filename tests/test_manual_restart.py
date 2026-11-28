@@ -119,6 +119,13 @@ class ManualCompanionRestartTests(unittest.TestCase):
                 fake.dialogs.askyesno.assert_not_called()
                 fake._start_companion_process_restart.assert_not_called()
 
+    def test_without_pending_update_restarts_the_current_install(self):
+        fake = self._fake_app()
+        app.CompanionApp._restart_companion(fake)
+        fake._start_companion_process_restart.assert_called_once()
+        fake._try_install_pending_update.assert_not_called()
+        fake._try_install_pending_exe_update.assert_not_called()
+
     def test_unavailable_helper_does_not_close_companion(self):
         fake = self._fake_app()
         with patch.object(app, "app_resource_path", return_value=Path("/not-found/restart_companion.ps1")):
