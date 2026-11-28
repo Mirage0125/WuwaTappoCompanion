@@ -12,6 +12,10 @@ permissions:
 
 jobs:
   unit-tests:
+    # A release commit briefly contains a staged source patch rather than the
+    # final expanded files. The release workflow applies it and pushes a second
+    # commit; run this independent workflow on that complete source commit.
+    if: ${{ hashFiles('.github/patches/v*.parts/*.b64') == '' }}
     runs-on: windows-latest
     steps:
       - name: Checkout
