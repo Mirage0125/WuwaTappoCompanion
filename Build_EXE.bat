@@ -9,6 +9,7 @@ if not exist "fonts\Lagu Sans Regular.otf" goto missing_fonts
 if not exist "assets\ui_bundle_parts\01.b64" goto missing_logo
 if not exist "assets\ui_bundle_parts\10.b64" goto missing_logo
 if not exist "scripts\auto_update_exe.ps1" goto missing_logo
+if not exist "scripts\restart_companion.ps1" goto missing_restart_helper
 
 echo This step downloads PyInstaller from PyPI if it is not installed.
 py -3 -m pip install --upgrade pyinstaller
@@ -24,6 +25,11 @@ exit /b 0
 :missing_icon
 echo ERROR: Required application icon icon.ico is missing.
 echo Restore icon.ico before building the EXE.
+pause
+exit /b 1
+
+:missing_restart_helper
+echo ERROR: Required manual restart helper scripts\restart_companion.ps1 is missing.
 pause
 exit /b 1
 
