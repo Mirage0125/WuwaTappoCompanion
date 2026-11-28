@@ -30,6 +30,7 @@ _DYNAMIC_PATTERNS = (
 
 
 _TRANSLATIONS_EN.update(dict([
+    ("Ожидание файла кликов", "Waiting for click file"),
     ("Ожидаю подключения Tappo…", "Waiting for Tappo connection…"),
     ("Запустите Tappo через Companion", "Launch Tappo through Companion"),
     ("Tappo уже запущен через Companion", "Tappo is already running through Companion"),
@@ -128,6 +129,12 @@ _TRANSLATIONS_EN.update(dict([
     ("Tappo подтвердил расход кликов", "Tappo confirmed the click cost"),
 ]))
 
+_EXTRA_DYNAMIC_PATTERNS = (
+    (re.compile(r"^CDP подключён · порт (\d+) · требуется вход в Tappo$"),
+     lambda match: f"CDP connected · port {match.group(1)} · sign in to Tappo"),
+)
+
+
 def translate_text(value: object, language: str = "ru") -> str:
     text = str(value if value is not None else "")
     if str(language).casefold() not in {"en", "english"}:
@@ -135,10 +142,11 @@ def translate_text(value: object, language: str = "ru") -> str:
     translated = _TRANSLATIONS_EN.get(text)
     if translated is not None:
         return translated
-    for pattern, replacement in _DYNAMIC_PATTERNS:
+    for pattern, replacement in _DYNAMIC_PATTERNS + _EXTRA_DYNAMIC_PATTERNS:
         match = pattern.fullmatch(text)
         if match:
             return replacement(match)
+    translated = text
     fragments = (
         ("Автосбор сундуков", "Chest collection"),
         ("Автосбор", "Chest collection"),
