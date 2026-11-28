@@ -216,6 +216,12 @@ _TRANSLATIONS_EN.update(dict([
     ("Отправлено Companion: 0", "Sent by Companion: 0"),
 ]))
 
+_TRANSLATIONS_EN.update(dict([
+    ("Да", "Yes"),
+    ("Нет", "No"),
+    ("ОК", "OK"),
+]))
+
 class LocalizedStringVar(StringVar):
     """StringVar that keeps the source text and updates its display on locale changes."""
     def __init__(self, master=None, value="", translator: Callable[[object], str] | None = None):

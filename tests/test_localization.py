@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 import tkinter
 
 import wuwa_tappo_companion as app
@@ -63,29 +63,54 @@ class LocalizationTests(unittest.TestCase):
         variable.retranslate()
         self.assertEqual(variable.get(), "Настройки")
 
-    def test_dialog_adapter_uses_native_messageboxes_and_preserves_parent(self):
-        native = SimpleNamespace(
-            showerror=Mock(return_value="ok"),
-            showwarning=Mock(return_value="ok"),
-            showinfo=Mock(return_value="ok"),
-            askyesno=Mock(return_value=True),
-            YES="yes",
-            NO="no",
-        )
+    def test_dialog_adapter_routes_every_message_type_to_the_themed_window(self):
         parent = object()
-        dialogs = app.CompanionDialogs(SimpleNamespace())
-        from unittest.mock import patch
-        with patch.object(app, "messagebox", native):
-            self.assertEqual(dialogs.showerror("Title", "Error text", parent=parent), "ok")
-            self.assertEqual(dialogs.showwarning("Title", "Warning text", parent=parent), "ok")
-            self.assertEqual(dialogs.showinfo("Title", "Info text", parent=parent), "ok")
-            self.assertTrue(dialogs.askyesno("Title", "Continue?", parent=parent))
-        native.showerror.assert_called_once_with("Title", "Error text", parent=parent)
-        native.showwarning.assert_called_once_with("Title", "Warning text", parent=parent)
-        native.showinfo.assert_called_once_with("Title", "Info text", parent=parent)
-        native.askyesno.assert_called_once_with(
-            "Title", "Continue?", parent=parent, default="yes"
+        app_stub = SimpleNamespace(_show_companion_dialog=Mock(side_effect=[None, None, None, True]))
+        dialogs = app.CompanionDialogs(app_stub)
+
+        self.assertIsNone(dialogs.showerror("Title", "Error text", parent=parent))
+        self.assertIsNone(dialogs.showwarning("Title", "Warning text", parent=parent))
+        self.assertIsNone(dialogs.showinfo("Title", "Info text", parent=parent))
+        self.assertTrue(dialogs.askyesno("Title", "Continue?", parent=parent, default="no"))
+
+        self.assertEqual(
+            app_stub._show_companion_dialog.call_args_list,
+            [
+                call("error", "Title", "Error text", parent=parent),
+                call("warning", "Title", "Warning text", parent=parent),
+                call("info", "Title", "Info text", parent=parent),
+                call("question", "Title", "Continue?", parent=parent, default="no"),
+            ],
         )
+
+    def test_dialog_geometry_centers_on_owner_and_stays_inside_virtual_screen(self):
+        width, height, x, y = app.calculate_companion_dialog_geometry(
+            owner_x=100, owner_y=120, owner_width=800, owner_height=600,
+            screen_x=0, screen_y=0, screen_width=1920, screen_height=1080,
+            requested_width=480, requested_height=300, margin=24,
+        )
+        self.assertEqual((width, height, x, y), (480, 300, 260, 270))
+
+        width, height, x, y = app.calculate_companion_dialog_geometry(
+            owner_x=1700, owner_y=900, owner_width=500, owner_height=400,
+            screen_x=0, screen_y=0, screen_width=1920, screen_height=1080,
+            requested_width=800, requested_height=700, margin=24,
+        )
+        self.assertEqual((width, height), (800, 700))
+        self.assertLessEqual(x + width, 1920 - 24)
+        self.assertLessEqual(y + height, 1080 - 24)
+        self.assertGreaterEqual(x, 24)
+        self.assertGreaterEqual(y, 24)
+
+        width, height, x, y = app.calculate_companion_dialog_geometry(
+            owner_x=0, owner_y=0, owner_width=0, owner_height=0,
+            screen_x=0, screen_y=0, screen_width=400, screen_height=260,
+            requested_width=800, requested_height=700, margin=24,
+        )
+        self.assertEqual((width, height), (352, 212))
+        self.assertGreaterEqual(x, 24)
+        self.assertGreaterEqual(y, 24)
+
 
     def test_language_is_persisted_and_language_switch_rebuilds_the_interface(self):
         from pathlib import Path
@@ -96,14 +121,26 @@ class LocalizationTests(unittest.TestCase):
         self.assertIn("self._build_ui()", source)
         self.assertIn("self._restore_running_controls()", source)
 
-    def test_dialog_adapter_does_not_create_borderless_modal_windows(self):
+    def test_dialog_uses_themed_widgets_and_native_window_focus_management(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        self.assertIn("messagebox.showerror(", source)
-        self.assertIn("messagebox.showwarning(", source)
-        self.assertIn("messagebox.showinfo(", source)
-        self.assertIn("messagebox.askyesno(", source)
-        self.assertIn("standard buttons", source)
+        self.assertIn("dialog.transient(owner)", source)
+        self.assertIn("dialog.grab_set()", source)
+        self.assertIn("dialog.focus_force()", source)
+        self.assertIn("dialog.wait_window()", source)
+        self.assertIn("dialog.winfo_reqheight()", source)
+        self.assertIn("calculate_companion_dialog_geometry(", source)
+        self.assertIn('text="×"', source)
+        self.assertNotIn("dialog.overrideredirect(True)", source)
+        self.assertNotIn("messagebox.showerror(", source)
+        self.assertNotIn("messagebox.showwarning(", source)
+        self.assertNotIn("messagebox.showinfo(", source)
+        self.assertNotIn("messagebox.askyesno(", source)
+
+    def test_dialog_action_labels_are_localized(self):
+        self.assertEqual(translate_text("Да", "en"), "Yes")
+        self.assertEqual(translate_text("Нет", "en"), "No")
+        self.assertEqual(translate_text("ОК", "en"), "OK")
 
 
 if __name__ == "__main__":

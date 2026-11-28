@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -101,6 +101,45 @@ def calculate_auto_ui_scale(width: int, height: int) -> float:
     height_ratio = max(1, int(height)) / UI_BASE_HEIGHT
     fitted = min(width_ratio, height_ratio)
     return round(max(UI_SCALE_MIN, min(UI_SCALE_MAX, fitted)), 2)
+
+
+def calculate_companion_dialog_geometry(
+    owner_x: int,
+    owner_y: int,
+    owner_width: int,
+    owner_height: int,
+    screen_x: int,
+    screen_y: int,
+    screen_width: int,
+    screen_height: int,
+    requested_width: int,
+    requested_height: int,
+    margin: int = 24,
+) -> tuple[int, int, int, int]:
+    """Clamp a themed dialog to the virtual screen and center it on its owner."""
+    screen_width = max(1, int(screen_width))
+    screen_height = max(1, int(screen_height))
+    screen_x = int(screen_x)
+    screen_y = int(screen_y)
+    margin = max(0, min(int(margin), screen_width // 4, screen_height // 4))
+
+    width = min(max(1, int(requested_width)), max(1, screen_width - 2 * margin))
+    height = min(max(1, int(requested_height)), max(1, screen_height - 2 * margin))
+
+    if int(owner_width) > 1 and int(owner_height) > 1:
+        center_x = int(owner_x) + int(owner_width) // 2
+        center_y = int(owner_y) + int(owner_height) // 2
+    else:
+        center_x = screen_x + screen_width // 2
+        center_y = screen_y + screen_height // 2
+
+    min_x = screen_x + margin
+    min_y = screen_y + margin
+    max_x = screen_x + screen_width - margin - width
+    max_y = screen_y + screen_height - margin - height
+    x = min(max(min_x, center_x - width // 2), max_x)
+    y = min(max(min_y, center_y - height // 2), max_y)
+    return width, height, x, y
 
 
 def rounded_frame_outline_bounds(
@@ -1360,31 +1399,24 @@ class RoundedButton(tk.Canvas):
 
 
 class CompanionDialogs:
-    """Reliable system message boxes with native Windows controls.
-
-    Borderless, canvas-rendered modal dialogs could capture input while their
-    custom buttons were not visible on some packaged Windows builds. Use the
-    platform messagebox implementation so every dialog has standard buttons,
-    keyboard handling, and window-manager placement.
-    """
+    """Drop-in messagebox-style API backed by Companion's themed modal."""
 
     def __init__(self, app):
         self.app = app
 
-    def showerror(self, title, message, parent=None, **kwargs):
-        return messagebox.showerror(title, str(message), parent=parent, **kwargs)
+    def showerror(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("error", title, message, parent=parent)
 
-    def showwarning(self, title, message, parent=None, **kwargs):
-        return messagebox.showwarning(title, str(message), parent=parent, **kwargs)
+    def showwarning(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("warning", title, message, parent=parent)
 
-    def showinfo(self, title, message, parent=None, **kwargs):
-        return messagebox.showinfo(title, str(message), parent=parent, **kwargs)
+    def showinfo(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("info", title, message, parent=parent)
 
-    def askyesno(self, title, message, parent=None, default=None, **kwargs):
-        options = dict(kwargs)
-        options["parent"] = parent
-        options["default"] = messagebox.YES if default is None else default
-        return bool(messagebox.askyesno(title, str(message), **options))
+    def askyesno(self, title, message, parent=None, default=None, **_kwargs):
+        return self.app._show_companion_dialog(
+            "question", title, message, parent=parent, default=default
+        )
 
 
 class CompanionApp:
@@ -1599,60 +1631,57 @@ class CompanionApp:
         parent=None,
         default=None,
     ):
-        """Show a borderless modal window that matches the Companion interface."""
-        owner = parent or self.root
+        """Show a themed, keyboard-accessible modal with reliable Windows focus."""
+        fallback_value = False if kind == "question" else None
+        result = {"value": fallback_value}
+        finished = {"value": False}
+
+        requested_owner = parent or self.root
         try:
+            if not requested_owner.winfo_exists():
+                requested_owner = self.root
+            owner = requested_owner.winfo_toplevel()
             if not owner.winfo_exists():
                 owner = self.root
         except (tk.TclError, AttributeError):
             owner = self.root
 
+        try:
+            previous_grab = owner.grab_current()
+        except (tk.TclError, AttributeError):
+            previous_grab = None
+        try:
+            previous_focus = owner.focus_get()
+        except (tk.TclError, AttributeError):
+            previous_focus = None
+
+        try:
+            scale = float(getattr(self, "ui_scale", 1.0))
+        except (TypeError, ValueError):
+            scale = 1.0
+        scale = max(0.85, min(1.25, scale))
+
+        def px(value: int) -> int:
+            return max(1, int(round(value * scale)))
+
         p = self.palette or self._palette()
+        try:
+            owner.update_idletasks()
+        except tk.TclError:
+            pass
+
         dialog = tk.Toplevel(owner)
+        dialog.withdraw()
         dialog.transient(owner)
-        dialog._companion_translate = self._t
-        dialog.overrideredirect(True)
+        dialog.title(self._t(str(title)))
         dialog.configure(bg=p["shell"])
         dialog.resizable(False, False)
+        dialog._companion_translate = self._t
 
-        outer = tk.Frame(dialog, bg=p["shell"], padx=2, pady=2)
-        outer.pack(fill="both", expand=True)
-        card = RoundedFrame(
-            outer, fill=p["panel"], outside=p["shell"], outline=p["outline"],
-            radius=20, padx=0, pady=0, border_width=UI_OUTLINE_WIDTH,
-        )
-        card.pack(fill="both", expand=True)
-
-        accent = p["error"] if kind == "error" else p["warning"] if kind == "warning" else p["accent"]
-        symbol = "!" if kind in {"error", "warning"} else "?" if kind == "question" else "i"
-        header = tk.Frame(card, bg=p["header"], padx=18, pady=12)
-        header.pack(fill="x")
-        tk.Label(
-            header, text=symbol, bg=accent, fg=p["button"], width=2, height=1,
-            font=self._ui_font(12, "bold"), relief="flat",
-        ).pack(side="left", padx=(0, 10))
-        self._smart_label(
-            header, text=str(title), bg=p["header"], fg=p["text"],
-            font=self._ui_font(13, "bold"), anchor="w", justify="left",
-        ).pack(side="left", fill="x", expand=True)
-        tk.Button(
-            header, text="×", command=lambda: finish(False if kind == "question" else None),
-            bg=p["header"], fg=p["muted"], activebackground=p["accent"],
-            activeforeground=p["button"], relief="flat", bd=0, highlightthickness=0,
-            font=("Segoe UI", 16, "bold"), cursor="hand2", padx=5,
-        ).pack(side="right")
-
-        body = tk.Frame(card, bg=p["panel"], padx=22, pady=18)
-        body.pack(fill="both", expand=True)
-        clean_message = str(message or "")
-        self._smart_label(
-            body, text=clean_message, bg=p["panel"], fg=p["text"],
-            font=self._ui_font(10), justify="left", anchor="w",
-            wraplength=410,
-        ).pack(fill="x", expand=True, anchor="w")
-
-        result = {"value": False}
         def finish(value):
+            if finished["value"]:
+                return
+            finished["value"] = True
             result["value"] = value
             try:
                 dialog.grab_release()
@@ -1663,54 +1692,201 @@ class CompanionApp:
             except tk.TclError:
                 pass
 
+        close_value = False if kind == "question" else None
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(close_value))
+
+        outer = tk.Frame(dialog, bg=p["shell"], padx=px(2), pady=px(2))
+        outer.pack(fill="both", expand=True)
+        card = RoundedFrame(
+            outer, fill=p["panel"], outside=p["shell"], outline=p["outline"],
+            radius=px(20), padx=0, pady=0, border_width=UI_OUTLINE_WIDTH,
+        )
+        card.pack(fill="both", expand=True)
+
+        accent = (
+            p["error"] if kind == "error"
+            else p["warning"] if kind == "warning"
+            else p["accent"]
+        )
+        symbol = "!" if kind in {"error", "warning"} else "?" if kind == "question" else "i"
+        header = tk.Frame(card, bg=p["header"], padx=px(18), pady=px(12))
+        header.pack(fill="x")
+        tk.Label(
+            header, text=symbol, bg=accent, fg=p["button"], width=2, height=1,
+            font=self._ui_font(12, "bold"), relief="flat",
+        ).pack(side="left", padx=(0, px(10)))
+        self._smart_label(
+            header, text=str(title), bg=p["header"], fg=p["text"],
+            font=self._ui_font(13, "bold"), anchor="w", justify="left",
+        ).pack(side="left", fill="x", expand=True)
+
+        close_button = tk.Button(
+            header, text="×", command=lambda: finish(close_value),
+            bg=p["header"], fg=p["muted"], activebackground=p["accent"],
+            activeforeground=p["button"], relief="flat", bd=0,
+            highlightthickness=0, font=self._ui_font(16, "bold"),
+            cursor="hand2", padx=px(5), takefocus=True,
+        )
+        close_button.pack(side="right")
+
+        body = tk.Frame(card, bg=p["panel"], padx=px(22), pady=px(18))
+        body.pack(fill="both", expand=True)
+        clean_message = str(message or "")
+
+        try:
+            screen_x = int(owner.winfo_vrootx())
+            screen_y = int(owner.winfo_vrooty())
+            screen_width = int(owner.winfo_vrootwidth())
+            screen_height = int(owner.winfo_vrootheight())
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            screen_x = screen_y = 0
+            try:
+                screen_width = int(owner.winfo_screenwidth())
+                screen_height = int(owner.winfo_screenheight())
+            except (tk.TclError, AttributeError, TypeError, ValueError):
+                screen_width, screen_height = 1280, 800
+
+        margin = px(24)
+        available_width = max(1, screen_width - 2 * margin)
+        width = min(px(480), available_width)
+        wraplength = max(120, width - px(70))
+        message_label = self._smart_label(
+            body, text=clean_message, bg=p["panel"], fg=p["text"],
+            font=self._ui_font(10), justify="left", anchor="w",
+            wraplength=wraplength,
+        )
+        message_label.pack(fill="x", expand=True, anchor="w")
+
         buttons = tk.Frame(body, bg=p["panel"])
-        buttons.pack(fill="x", pady=(17, 0))
+        buttons.pack(fill="x", pady=(px(17), 0))
+
+        button_common = {
+            "relief": "flat",
+            "bd": 0,
+            "highlightthickness": px(1),
+            "highlightbackground": p["outline"],
+            "highlightcolor": p["accent_edge"],
+            "font": self._ui_font(9, "bold"),
+            "cursor": "hand2",
+            "takefocus": True,
+        }
+
+        def make_button(text, command, *, background, foreground, active_background,
+                        active_foreground, padx):
+            return tk.Button(
+                buttons,
+                text=self._t(text),
+                command=command,
+                bg=background,
+                fg=foreground,
+                activebackground=active_background,
+                activeforeground=active_foreground,
+                padx=px(padx),
+                pady=px(7),
+                **button_common,
+            )
+
         if kind == "question":
-            affirmative = RoundedButton(
-                buttons, text="Да", command=lambda: finish(True),
-                bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
-                outside=p["panel"], outline=p["accent_edge"], radius=11,
-                padx=20, pady=7, font=self._ui_font(9, "bold"),
+            affirmative = make_button(
+                "Да", lambda: finish(True),
+                background=p["accent"], foreground=p["button"],
+                active_background=p["accent_edge"], active_foreground=p["button"],
+                padx=20,
             )
-            negative = RoundedButton(
-                buttons, text="Нет", command=lambda: finish(False),
-                bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"],
-                outside=p["panel"], outline=p["outline"], radius=11,
-                padx=20, pady=7, font=self._ui_font(9, "bold"),
+            negative = make_button(
+                "Нет", lambda: finish(False),
+                background=p["panel_alt"], foreground=p["text"],
+                active_background=p["accent"], active_foreground=p["button"],
+                padx=20,
             )
-            negative.pack(side="right", padx=(8, 0))
+            negative.pack(side="right", padx=(px(8), 0))
             affirmative.pack(side="right")
             default_is_no = str(default).casefold() in {"no", "cancel"}
             default_button = negative if default_is_no else affirmative
-            dialog.bind("<Return>", lambda _event: finish(not default_is_no))
+            default_button.configure(default="active")
+
+            def activate_default(_event=None):
+                finish(False if default_is_no else True)
+                return "break"
         else:
-            okay = RoundedButton(
-                buttons, text="ОК", command=lambda: finish(None),
-                bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
-                outside=p["panel"], outline=p["accent_edge"], radius=11,
-                padx=24, pady=7, font=self._ui_font(9, "bold"),
+            okay = make_button(
+                "ОК", lambda: finish(None),
+                background=p["accent"], foreground=p["button"],
+                active_background=p["accent_edge"], active_foreground=p["button"],
+                padx=24,
             )
             okay.pack(side="right")
             default_button = okay
-            dialog.bind("<Return>", lambda _event: finish(None))
+            default_button.configure(default="active")
 
-        dialog.bind("<Escape>", lambda _event: finish(False if kind == "question" else None))
-        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False if kind == "question" else None))
+            def activate_default(_event=None):
+                finish(None)
+                return "break"
+
+        dialog.bind("<Return>", activate_default)
+        dialog.bind("<Escape>", lambda _event: (finish(close_value), "break")[1])
+
+        # Set the width before measuring: the actual wrapped label height is
+        # more reliable than estimating it from character counts.
+        dialog.geometry(f"{width}x1")
         dialog.update_idletasks()
-        width = 480
-        message_lines = sum(max(1, (len(line) + 60) // 61) for line in clean_message.splitlines()) or 1
-        height = min(440, max(190, 145 + message_lines * 21))
+        requested_height = max(px(190), int(dialog.winfo_reqheight()) + px(6))
         try:
-            owner.update_idletasks()
-            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - width) // 2)
-            y = owner.winfo_rooty() + max(0, (owner.winfo_height() - height) // 2)
-        except tk.TclError:
-            x = y = 100
+            owner_x = int(owner.winfo_rootx())
+            owner_y = int(owner.winfo_rooty())
+            owner_width = int(owner.winfo_width())
+            owner_height = int(owner.winfo_height())
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            owner_x = owner_y = 0
+            owner_width = owner_height = 0
+
+        width, height, x, y = calculate_companion_dialog_geometry(
+            owner_x, owner_y, owner_width, owner_height,
+            screen_x, screen_y, screen_width, screen_height,
+            width, requested_height, margin,
+        )
         dialog.geometry(f"{width}x{height}+{x}+{y}")
-        dialog.lift()
-        dialog.grab_set()
-        default_button.focus_set()
-        dialog.wait_window()
+        dialog.deiconify()
+        try:
+            dialog.lift(owner)
+        except tk.TclError:
+            try:
+                dialog.lift()
+            except tk.TclError:
+                pass
+        try:
+            dialog.grab_set()
+        except tk.TclError as exc:
+            write_launch_log("Не удалось установить модальный захват окна Companion: " + str(exc))
+        try:
+            dialog.focus_force()
+            default_button.focus_set()
+        except tk.TclError:
+            pass
+
+        try:
+            dialog.wait_window()
+        finally:
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+
+            try:
+                if previous_grab is not None and previous_grab.winfo_exists():
+                    previous_grab.grab_set()
+                elif previous_focus is not None and previous_focus.winfo_exists():
+                    previous_focus.focus_set()
+                elif owner.winfo_exists():
+                    owner.focus_set()
+            except (tk.TclError, AttributeError):
+                pass
+
         return result["value"] if kind == "question" else None
 
     def _theme_asset_key(self) -> str:
