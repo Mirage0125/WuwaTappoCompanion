@@ -87,6 +87,43 @@ class UiPreferenceTests(unittest.TestCase):
         )
 
 
+
+    def test_settings_rows_reserve_a_separate_control_column(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn("layout.grid_columnconfigure(1, weight=0, minsize=control_width)", source)
+        self.assertIn("row.control_box = control_box", source)
+        self.assertIn("text_box.winfo_width()", source)
+        self.assertIn("self._make_switch(row.control_box", source)
+
+    def test_switches_and_brand_are_native_not_pngs(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn("Draw an accessible native ON/OFF pill", source)
+        self.assertNotIn("ActiveButton.png", source)
+        self.assertNotIn("InactiveButton.png", source)
+        self.assertNotIn("WuwaTappoLogo.png", source)
+        self.assertIn('text="Wuwa"', source)
+        self.assertIn('text="Tappo"', source)
+
+    def test_manual_update_button_is_present_and_uses_the_same_release_checker(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('text="Проверить обновления"', source)
+        self.assertIn("command=self._manual_update_check", source)
+        self.assertIn("fetch_latest_release(", source)
+        self.assertIn("self.update_check_status_var.set(message)", source)
+        self.assertIn("Обновлений нет · последняя", source)
+
+    def test_numeric_entry_controls_and_dynamic_hotkey_use_number_font(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('font=self._number_font(9)', source)
+        self.assertIn('font=self._number_font(11)', source)
+        self.assertIn('number_font=self._number_font(10, "bold")', source)
+        self.assertIn('self._number_font_spec', source)
+        self.assertIn('any(char.isdigit() for char in self._text)', source)
+
     def test_switch_state_labels_are_explicit(self):
         self.assertEqual(app.switch_state_label(True), "ВКЛ")
         self.assertEqual(app.switch_state_label(False), "ВЫКЛ")

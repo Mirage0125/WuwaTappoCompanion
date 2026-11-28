@@ -3,6 +3,10 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 
+if not exist "fonts\*.ttf" if not exist "fonts\*.otf" if not exist "fonts\*.ttc" (
+  echo NOTE: No local font files found in fonts. The app will use installed fallback fonts.
+)
+
 echo This step downloads PyInstaller from PyPI if it is not installed.
 py -3 -m pip install --upgrade pyinstaller
 if errorlevel 1 goto build_failed

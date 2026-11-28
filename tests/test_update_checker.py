@@ -1,4 +1,4 @@
-import json
+﻿import json
 import unittest
 import update_checker as updater
 import wuwa_tappo_companion as app
@@ -96,6 +96,16 @@ class UpdateCheckerTests(unittest.TestCase):
             with self.subTest(repository=repository):
                 with self.assertRaises(ValueError):
                     updater.fetch_latest_release(repository, opener=lambda *_a, **_k: self.fail("network called"))
+
+    def test_missing_latest_release_returns_actionable_message(self):
+        from urllib.error import HTTPError
+
+        def missing(_request, timeout):
+            raise HTTPError("https://api.github.com/repos/owner/repo/releases/latest",
+                            404, "Not Found", {}, None)
+
+        with self.assertRaisesRegex(RuntimeError, "стабильный релиз"):
+            updater.fetch_latest_release("Mirage0125/WuwaTappoCompanion", opener=missing)
 
     def test_draft_or_prerelease_is_rejected(self):
         for payload in (

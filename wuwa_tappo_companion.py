@@ -27,13 +27,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 from ctypes import wintypes
-from typing import Optional
+from typing import Iterable, Optional
 
 import tappo_cdp
-from update_checker import LatestRelease, check_for_update
+from update_checker import (LatestRelease, check_for_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 
@@ -126,7 +126,7 @@ def mode_requires_cdp(mode: str) -> bool:
 
 
 def switch_state_label(enabled: bool) -> str:
-    """Return a clear on/off label for the image-backed settings switches."""
+    """Return a clear on/off label for native-drawn settings switches."""
     return "ВКЛ" if bool(enabled) else "ВЫКЛ"
 
 
@@ -143,42 +143,56 @@ def app_resource_path(filename: str) -> Path:
     return bundle_root / filename
 
 
-def load_private_fonts(root: tk.Tk) -> tuple[list[Path], Optional[str]]:
-    """Load bundled fonts privately for this process; never install system-wide."""
-    if not IS_WINDOWS:
-        return [], None
-    fonts_dir = app_resource_path("fonts")
-    if not fonts_dir.is_dir():
-        return [], None
+def discover_font_families(available: Iterable[str]) -> tuple[Optional[str], Optional[str]]:
+    """Select the Cyrillic UI face and the Latin-only numeric face separately."""
+    names = {str(name).casefold(): str(name) for name in available}
+    ui = next((names[key.casefold()] for key in ("Faberge",) if key.casefold() in names), None)
+    digits = next((names[key.casefold()] for key in ("Lagu Sans", "LaguSans-Regular", "LaguSans")
+                   if key.casefold() in names), None)
+    return ui, digits
+
+
+def font_for_label_text(base_font, number_family: str, text: str):
+    """Use a Latin numeric family for any label string containing digits."""
+    if not any(character.isdigit() for character in str(text or "")):
+        return base_font
+    if isinstance(base_font, (tuple, list)) and len(base_font) >= 2:
+        size = int(base_font[1])
+        weight = str(base_font[2]) if len(base_font) >= 3 else "normal"
+        return (number_family, size, weight)
+    return base_font
+
+
+def load_private_fonts(root: tk.Tk) -> tuple[list[Path], Optional[str], Optional[str]]:
+    """Load optional user-provided fonts privately and return UI/numeric families."""
+    before: set[str] = set()
     try:
         before = set(tkfont.families(root))
     except tk.TclError:
-        before = set()
-    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-    add_font = gdi32.AddFontResourceExW
-    add_font.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
-    add_font.restype = ctypes.c_int
+        pass
+
     loaded: list[Path] = []
-    for path in sorted(fonts_dir.iterdir()):
-        if path.suffix.lower() in {".ttf", ".otf", ".ttc"} and path.is_file():
-            if add_font(str(path), 0x10, None):  # FR_PRIVATE
-                loaded.append(path)
-    if not loaded:
-        return [], None
+    fonts_dir = app_resource_path("fonts")
+    if IS_WINDOWS and fonts_dir.is_dir():
+        try:
+            gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+            add_font = gdi32.AddFontResourceExW
+            add_font.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+            add_font.restype = ctypes.c_int
+            for path in sorted(fonts_dir.iterdir()):
+                if path.suffix.lower() in {".ttf", ".otf", ".ttc"} and path.is_file():
+                    if add_font(str(path), 0x10, None):  # FR_PRIVATE
+                        loaded.append(path)
+        except (AttributeError, OSError):
+            loaded = []
+
     try:
         root.update_idletasks()
-        after = set(tkfont.families(root))
+        available = set(tkfont.families(root))
     except tk.TclError:
-        after = set()
-    # The supplied UI package defines Faberge as the Russian interface face.
-    # Lagu Sans is bundled alongside it for a future English UI. Prefer the
-    # explicit Russian family instead of whichever face Windows enumerates first.
-    preferred = ("Faberge", "LaguSans-Regular", "Lagu Sans")
-    selected = next((family for family in preferred if family in after), None)
-    if selected is None:
-        newly_visible = sorted(after - before)
-        selected = newly_visible[0] if newly_visible else None
-    return loaded, selected
+        available = before
+    ui_family, number_family = discover_font_families(available)
+    return loaded, ui_family, number_family
 
 def unload_private_fonts(paths: list[Path]) -> None:
     if not IS_WINDOWS or not paths:
@@ -1082,7 +1096,7 @@ class RoundedButton(tk.Canvas):
     OUTLINE_WIDTH = UI_OUTLINE_WIDTH
     def __init__(self, parent, *, text="", textvariable=None, command=None,
                  bg="#ffffff", fg="#222222", activebackground=None, activeforeground=None,
-                 font=("Georgia", 10), padx=14, pady=8, radius=13, state="normal",
+                 font=("Georgia", 10), number_font=None, padx=14, pady=8, radius=13, state="normal",
                  disabledforeground=None, cursor="hand2", anchor="center", outline=None,
                  outside=None, **kwargs):
         self._text = str(text)
@@ -1094,6 +1108,7 @@ class RoundedButton(tk.Canvas):
         self._active_fill = activebackground or bg
         self._active_fg = activeforeground or fg
         self._font_spec = font
+        self._number_font_spec = number_font
         self._font_obj = None
         self._padx = int(padx)
         self._pady = int(pady)
@@ -1120,7 +1135,10 @@ class RoundedButton(tk.Canvas):
         self.after_idle(self._redraw)
 
     def _refresh_font(self):
-        self._font_obj = tkfont.Font(self, font=self._font_spec)
+        selected = self._font_spec
+        if self._number_font_spec is not None and any(char.isdigit() for char in self._text):
+            selected = self._number_font_spec
+        self._font_obj = tkfont.Font(self, font=selected)
 
     def _preferred_size(self):
         if self._font_obj is None:
@@ -1131,6 +1149,7 @@ class RoundedButton(tk.Canvas):
     def _refresh_text(self, *_):
         if self._textvariable is not None:
             self._text = str(self._textvariable.get())
+            self._refresh_font()
             preferred_width, _ = self._preferred_size()
             super().configure(width=preferred_width)
             self._redraw()
@@ -1188,7 +1207,7 @@ class RoundedButton(tk.Canvas):
             cnf = None
         canvas_options = {}
         custom = {"text", "textvariable", "command", "bg", "background", "fg", "foreground",
-                  "activebackground", "activeforeground", "font", "padx", "pady", "radius",
+                  "activebackground", "activeforeground", "font", "number_font", "padx", "pady", "radius",
                   "state", "disabledforeground", "anchor", "outline", "cursor", "selectcolor", "outside"}
         for key, value in kwargs.items():
             if key not in custom:
@@ -1215,6 +1234,9 @@ class RoundedButton(tk.Canvas):
                 self._active_fg = value
             elif key == "font":
                 self._font_spec = value
+                self._refresh_font()
+            elif key == "number_font":
+                self._number_font_spec = value
                 self._refresh_font()
             elif key == "padx":
                 self._padx = int(value)
@@ -1255,8 +1277,12 @@ class CompanionApp:
         self._log_refresh_after_id = None
         activate_log_session()
         write_launch_log("Сессия Companion начата")
-        self.private_font_paths, private_family = load_private_fonts(root)
+        self.private_font_paths, private_family, number_family = load_private_fonts(root)
         self.ui_font_family = private_family or "Georgia"
+        # Lagu Sans is Latin-only and is used only for numeric values. When its
+        # licensed font file is present in fonts/ (or already installed), Tk
+        # discovers it here; Russian copy continues to use Faberge/Georgia.
+        self.number_font_family = number_family or "Segoe UI"
         self.root.title(f"{APP_NAME} v{VERSION}")
         self.root.geometry("996x632")
         self.root.minsize(820, 560)
@@ -1344,6 +1370,9 @@ class CompanionApp:
         self.autostart_command: Optional[str] = None
         self.auto_farm_start_pending = False
         self.auto_farm_start_scheduled = False
+        self.update_check_status_var = tk.StringVar(value="Автопроверка при запуске")
+        self._manual_update_check_busy = False
+        self.manual_update_button = None
 
         self._load_settings()
         self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
@@ -1381,24 +1410,79 @@ class CompanionApp:
         return (getattr(self, "ui_font_family", "Georgia"),
                 max(7, int(size * getattr(self, "ui_scale", 1.0))), weight)
 
+    def _number_font(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
+        """Use Lagu Sans for numeric values, with a safe system fallback."""
+        return (getattr(self, "number_font_family", "Segoe UI"),
+                max(7, int(size * getattr(self, "ui_scale", 1.0))), weight)
+
+    def _smart_label(self, parent, cnf=None, **kwargs):
+        """Create a label that switches digits to the dedicated Latin font.
+
+        Tk/Windows font fallback handles Cyrillic glyphs when the numeric font
+        is Latin-only, so mixed Russian text and numbers can stay in one label.
+        """
+        options = dict(cnf or {}) if isinstance(cnf, dict) else {}
+        options.update(kwargs)
+        base_font = options.get("font", self._ui_font(10))
+        variable = options.get("textvariable")
+        static_text = options.get("text", "")
+
+        def current_text() -> str:
+            if variable is not None:
+                try:
+                    return str(variable.get())
+                except (tk.TclError, AttributeError):
+                    return ""
+            return str(static_text or "")
+
+        def selected_font():
+            return font_for_label_text(
+                base_font, getattr(self, "number_font_family", "Segoe UI"), current_text()
+            )
+
+        options["font"] = selected_font()
+        label = tk.Label(parent, **options)
+        if variable is not None and hasattr(variable, "trace_add"):
+            try:
+                trace_id = variable.trace_add("write", lambda *_: label.configure(font=selected_font()))
+                def remove_trace(event):
+                    if event.widget is label:
+                        try:
+                            variable.trace_remove("write", trace_id)
+                        except (tk.TclError, AttributeError):
+                            pass
+                label.bind("<Destroy>", remove_trace, add="+")
+            except (tk.TclError, AttributeError):
+                pass
+        return label
+
     def _theme_asset_key(self) -> str:
         """The interface is fixed to the single supported light appearance."""
         return "white"
 
     def _nav_icon(self, page: str, active: bool) -> tk.PhotoImage:
-        state = "active" if active else "inactive"
-        key = (self._theme_asset_key(), page, state)
+        """Load the current supplied single-state navigation glyph."""
+        key = ("current", page, "active" if active else "inactive")
         if key not in self.nav_icon_cache:
-            theme, name, selected = key
-            path = app_resource_path(f"assets/nav_icons/{name}_{theme}_{selected}.png")
-            self.nav_icon_cache[key] = tk.PhotoImage(file=str(path))
+            filename = {"home": "home.png", "auto": "auto.png",
+                        "settings": "set.png", "logs": "logs.png"}.get(page)
+            if filename is None:
+                raise ValueError(f"Неизвестная страница навигации: {page}")
+            self.nav_icon_cache[key] = tk.PhotoImage(
+                file=str(app_resource_path(f"assets/{filename}"))
+            )
         return self.nav_icon_cache[key]
 
     def _toolbar_icon(self, name: str) -> tk.PhotoImage:
-        key = (self._theme_asset_key(), name)
+        key = ("current", name)
         if key not in self.toolbar_icon_cache:
-            path = app_resource_path(f"assets/ui_icons/{name}_{key[0]}.png")
-            self.toolbar_icon_cache[key] = tk.PhotoImage(file=str(path))
+            filename = {"close": "close.png", "maximize": "max.png",
+                        "minimize": "min.png"}.get(name)
+            if filename is None:
+                raise ValueError(f"Неизвестная кнопка заголовка: {name}")
+            self.toolbar_icon_cache[key] = tk.PhotoImage(
+                file=str(app_resource_path(f"assets/{filename}"))
+            )
         return self.toolbar_icon_cache[key]
 
     def _palette(self) -> dict[str, str]:
@@ -1465,11 +1549,11 @@ class CompanionApp:
 
         # Status variables remain attached for the monitor worker, while the
         # supplied mockup keeps the title bar free of an extra status strip.
-        self.monitor_dot = tk.Label(main, text="●", bg=p["header"], fg=p["warning"],
+        self.monitor_dot = self._smart_label(main, text="●", bg=p["header"], fg=p["warning"],
                                     font=("Segoe UI Symbol", max(9, int(11 * scale))))
-        self.tappo_state_label = tk.Label(main, textvariable=self.tappo_state_var,
+        self.tappo_state_label = self._smart_label(main, textvariable=self.tappo_state_var,
                                           bg=p["header"], fg=p["text"], font=self._ui_font(9, "bold"))
-        self.cdp_status_inline = tk.Label(main, textvariable=self.cdp_status_var,
+        self.cdp_status_inline = self._smart_label(main, textvariable=self.cdp_status_var,
                                           bg=p["header"], fg=p["muted"], font=self._ui_font(8))
 
         # The rounded page card and its scrollbar are siblings. The rail sits
@@ -1536,10 +1620,10 @@ class CompanionApp:
         row = tk.Frame(parent, bg=p["body"])
         row.pack(fill="x", padx=(int(21 * self.ui_scale), int(23 * self.ui_scale)),
                  pady=(0, int(bottom_pad * self.ui_scale)))
-        tk.Label(row, text=title, bg=p["body"], fg=p["text"],
+        self._smart_label(row, text=title, bg=p["body"], fg=p["text"],
                  font=self._ui_font(24, "normal")).pack(side="left", anchor="w")
         if detail:
-            tk.Label(row, text=detail, bg=p["body"], fg=p["muted"],
+            self._smart_label(row, text=detail, bg=p["body"], fg=p["muted"],
                      font=self._ui_font(9)).pack(side="right", anchor="e", padx=(8, 0))
         return row
 
@@ -1551,11 +1635,18 @@ class CompanionApp:
         if width:
             card.configure(width=int(width * self.ui_scale))
         card.pack(side="left", fill="both", expand=True, padx=(0, int(8 * self.ui_scale)))
-        tk.Label(card, text=title, bg=p["panel_alt"], fg=p["text"],
+        self._smart_label(card, text=title, bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(13)).pack(anchor="w")
-        value_label = tk.Label(card, textvariable=variable, bg=p["panel_alt"], fg=p["button"],
-                               font=self._ui_font(22 if large else 14, "bold"),
-                               justify="left", anchor="w", wraplength=360)
+        numeric_variables = (
+            getattr(self, "clicks_var", None),
+            getattr(self, "balance_var", None),
+            getattr(self, "live_clicks_var", None),
+        )
+        is_numeric_value = any(variable is candidate for candidate in numeric_variables)
+        value_font = (self._number_font(22 if large else 14, "bold")
+                      if is_numeric_value else self._ui_font(22 if large else 14, "bold"))
+        value_label = self._smart_label(card, textvariable=variable, bg=p["panel_alt"], fg=p["button"],
+                               font=value_font, justify="left", anchor="w", wraplength=360)
         value_label.pack(anchor="w", fill="x", pady=(7, 0))
         self._bind_responsive_wrap(value_label, max_width=360, horizontal_inset=28)
         return card
@@ -1610,29 +1701,24 @@ class CompanionApp:
 
     def _label(self, parent, text: str, *, bg: Optional[str] = None, fg: Optional[str] = None,
                size: int = 10, weight: str = "normal", **kwargs):
-        return tk.Label(parent, text=text, bg=bg or self.palette["panel"],
+        return self._smart_label(parent, text=text, bg=bg or self.palette["panel"],
                         fg=fg or self.palette["text"], font=self._ui_font(size, weight), **kwargs)
 
     def _build_sidebar(self, parent: tk.Frame) -> None:
         p = self.palette
         scale = self.ui_scale
-        logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(156 * scale))
+        logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(148 * scale))
         logo_holder.pack(fill="x")
         logo_holder.pack_propagate(False)
-        logo_path = app_resource_path("assets/WuwaTappoLogo.png")
-        try:
-            logo = tk.PhotoImage(file=str(logo_path))
-            # Source image is 756x408; subsample 4 reproduces the 189x102 Figma logo.
-            if logo.width() > 250:
-                logo = logo.subsample(4, 4)
-            self.logo_image = logo
-            tk.Label(logo_holder, image=self.logo_image, bg=p["sidebar"], bd=0).pack(
-                anchor="center", pady=(int(5 * scale), 0))
-            tk.Label(logo_holder, text="Companion", bg=p["sidebar"], fg=p["button_text"],
-                     font=self._ui_font(13, "bold")).pack(anchor="center", pady=(0, int(3 * scale)))
-        except Exception:
-            tk.Label(logo_holder, text="Wuwa\nTappo\nCompanion", bg=p["sidebar"], fg=p["accent"],
-                     font=self._ui_font(20, "bold"), justify="center").pack(pady=15)
+        brand = tk.Frame(logo_holder, bg=p["sidebar"])
+        brand.pack(expand=True, anchor="center", pady=(int(5 * scale), 0))
+        self._smart_label(brand, text="Wuwa", bg=p["sidebar"], fg=p["accent"],
+                 font=self._ui_font(25, "bold"), justify="center").pack(anchor="center")
+        self._smart_label(brand, text="Tappo", bg=p["sidebar"], fg=p["button_text"],
+                 font=self._ui_font(24, "bold"), justify="center").pack(anchor="center", pady=(0, 0))
+        tk.Frame(brand, bg=p["accent"], height=max(2, int(2 * scale)), width=int(68 * scale)).pack(
+            anchor="center", pady=(int(5 * scale), 0)
+        )
 
         nav = tk.Frame(parent, bg=p["sidebar"])
         nav.pack(fill="x", pady=int(10 * scale))
@@ -1655,7 +1741,7 @@ class CompanionApp:
             btn.pack(fill="x", padx=int(5 * scale), pady=(int(2 * scale), int(29 * scale)))
             self.nav_buttons[page] = btn
         tk.Frame(parent, bg=p["sidebar"]).pack(fill="both", expand=True)
-        tk.Label(parent, text=f"v{VERSION}", bg=p["sidebar"], fg=p["accent"],
+        self._smart_label(parent, text=f"v{VERSION}", bg=p["sidebar"], fg=p["accent"],
                  font=self._ui_font(9)).pack(side="bottom", anchor="w", padx=18, pady=14)
 
     def _build_topbar(self, parent: tk.Frame) -> None:
@@ -1666,7 +1752,7 @@ class CompanionApp:
         bar.pack_propagate(False)
         left = tk.Frame(bar, bg=p["header"])
         left.pack(side="left", padx=int(18 * scale), pady=int(11 * scale))
-        tk.Label(left, text=f"Автомасштаб · {round(self.ui_scale * 100)}%  (85–125%)",
+        self._smart_label(left, text=f"Автомасштаб · {round(self.ui_scale * 100)}%  (85–125%)",
                  bg=p["header"], fg=p["muted"], font=self._ui_font(9)).pack(anchor="w")
         controls = tk.Frame(bar, bg=p["header"])
         controls.pack(side="right", padx=int(21 * scale), pady=int(15 * scale))
@@ -1686,9 +1772,12 @@ class CompanionApp:
                            bd=0, highlightthickness=0, cursor="hand2", takefocus=True)
         if icon_key:
             image = self._toolbar_icon(icon_key)
-            if image.width() < diameter:
-                factor = max(1, int(round(diameter / image.width() * 4)))
-                image = image.zoom(factor, factor).subsample(4, 4)
+            if image.width() != diameter:
+                from fractions import Fraction
+                ratio = Fraction(diameter, image.width()).limit_denominator(10)
+                image = image.zoom(ratio.numerator, ratio.numerator).subsample(
+                    ratio.denominator, ratio.denominator
+                )
             canvas.create_image(diameter / 2, diameter / 2, image=image)
             canvas._icon_ref = image
         canvas.bind("<Button-1>", lambda _event: command())
@@ -1709,14 +1798,14 @@ class CompanionApp:
         left = self._value_card(row, "Клики", self.clicks_var)
         right = self._value_card(row, "Никнейм", self.profile_var, large=False)
         self._bind_responsive_card_row(row, (left, right), base_threshold=720)
-        updated_label = tk.Label(clicks_panel, textvariable=self.updated_var, bg=p["panel"], fg=p["muted"],
+        updated_label = self._smart_label(clicks_panel, textvariable=self.updated_var, bg=p["panel"], fg=p["muted"],
                  font=self._ui_font(9))
         updated_label.pack(anchor="w", pady=(8, 0))
         self._bind_responsive_wrap(updated_label, max_width=690)
 
         live = self._panel(page, padx=15, pady=13)
         live.pack(fill="x", pady=(0, int(12 * scale)))
-        tk.Label(live, text="Баланс и сундуки", bg=p["panel"], fg=p["text"],
+        self._smart_label(live, text="Баланс и сундуки", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(20)).pack(anchor="w", pady=(0, 8))
         first = tk.Frame(live, bg=p["panel"])
         first.pack(fill="x")
@@ -1725,7 +1814,7 @@ class CompanionApp:
             self._value_card(first, "Клики в Tappo", self.live_clicks_var),
         )
         self._bind_responsive_card_row(first, first_cards, base_threshold=720)
-        synced_label = tk.Label(live, textvariable=self.synced_clicks_var, bg=p["panel"], fg=p["muted"],
+        synced_label = self._smart_label(live, textvariable=self.synced_clicks_var, bg=p["panel"], fg=p["muted"],
                                 font=self._ui_font(9))
         synced_label.pack(anchor="w", pady=(6, 9))
         self._bind_responsive_wrap(synced_label, max_width=690)
@@ -1736,14 +1825,14 @@ class CompanionApp:
             self._value_card(second, "Нижний сундук", self.lower_chest_var, large=False),
         )
         self._bind_responsive_card_row(second, second_cards, base_threshold=720)
-        cdp_updated_label = tk.Label(live, textvariable=self.cdp_updated_var, bg=p["panel"], fg=p["muted"],
+        cdp_updated_label = self._smart_label(live, textvariable=self.cdp_updated_var, bg=p["panel"], fg=p["muted"],
                                      font=self._ui_font(9))
         cdp_updated_label.pack(anchor="w", pady=(8, 0))
         self._bind_responsive_wrap(cdp_updated_label, max_width=690)
 
         launch = self._panel(page, padx=15, pady=13)
         launch.pack(fill="x", pady=(0, int(14 * scale)))
-        tk.Label(launch, text="Подключение к оригинальному Tappo", bg=p["panel"], fg=p["text"],
+        self._smart_label(launch, text="Подключение к оригинальному Tappo", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(18)).pack(anchor="w")
         launch_row = tk.Frame(launch, bg=p["panel"])
         launch_row.pack(fill="x", pady=(10, 5))
@@ -1762,19 +1851,19 @@ class CompanionApp:
             launch_row, text="Проверить зависшую запись CDP", command=self.cleanup_legacy_cdp_setup,
             bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
             padx=int(8 * scale), pady=int(9 * scale), font=self._ui_font(8), cursor="hand2")
-        launch_hint = tk.Label(
+        launch_hint = self._smart_label(
             launch, text="Для баланса и таймеров запускай Tappo этой кнопкой. Windows может запросить UAC.",
             bg=p["panel"], fg=p["muted"], font=self._ui_font(9), wraplength=690,
             justify="left", anchor="w")
         launch_hint.pack(anchor="w", fill="x", pady=(5, 0))
         self._bind_responsive_wrap(launch_hint, max_width=690)
-        cdp_hint = tk.Label(
+        cdp_hint = self._smart_label(
             launch, text="CDP работает локально, но без отдельной фильтрации другие программы на этом компьютере потенциально могут обратиться к его порту.",
             bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=690,
             justify="left", anchor="w")
         cdp_hint.pack(anchor="w", fill="x", pady=(3, 0))
         self._bind_responsive_wrap(cdp_hint, max_width=690)
-        cdp_status_label = tk.Label(
+        cdp_status_label = self._smart_label(
             launch, textvariable=self.cdp_status_var, bg=p["panel"], fg=p["text"],
             font=self._ui_font(9, "bold"), wraplength=690, justify="left", anchor="w")
         cdp_status_label.pack(anchor="w", fill="x", pady=(8, 0))
@@ -1786,7 +1875,7 @@ class CompanionApp:
         self._section_heading(page, "Авто", "Управление автофармом и автокликером", bottom_pad=3)
         intro = self._panel(page, padx=15, pady=12)
         intro.pack(fill="x", pady=(0, int(12 * scale)))
-        intro_label = tk.Label(
+        intro_label = self._smart_label(
             intro, text="Выбери, какие задачи Companion должен выполнять. Режим можно менять перед каждым запуском.",
             bg=p["panel"], fg=p["text"], font=self._ui_font(11), wraplength=660,
             justify="left", anchor="w")
@@ -1794,7 +1883,7 @@ class CompanionApp:
         self._bind_responsive_wrap(intro_label, max_width=660)
         modes = self._panel(page, padx=13, pady=12)
         modes.pack(fill="x", pady=(0, int(12 * scale)))
-        tk.Label(modes, text="Режим работы", bg=p["panel"], fg=p["text"],
+        self._smart_label(modes, text="Режим работы", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(17)).pack(anchor="w", pady=(0, 8))
         mode_options = (
             (MODE_BOTH, "Автофарм + автокликер", "Сундуки и клики одновременно", "Обе задачи работают вместе"),
@@ -1824,37 +1913,37 @@ class CompanionApp:
                                        outline=p["outline"], radius=max(12, int(17 * scale)),
                                        padx=int(9 * scale), pady=int(11 * scale))
             detail_card.pack(fill="both", expand=True)
-            tk.Label(detail_card, text=description, bg=p["panel_alt"], fg=p["text"],
+            self._smart_label(detail_card, text=description, bg=p["panel_alt"], fg=p["text"],
                      font=self._ui_font(9), wraplength=int(195 * scale), justify="center").pack(
                          fill="x", expand=True)
-            tk.Label(detail_card, text=detail, bg=p["panel_alt"], fg=p["muted"],
+            self._smart_label(detail_card, text=detail, bg=p["panel_alt"], fg=p["muted"],
                      font=self._ui_font(8), wraplength=int(195 * scale), justify="center").pack(
                          fill="x", pady=(6, 0))
             self.mode_buttons.append(radio)
             self.mode_card_frames[value] = (pill, detail_card, radio)
         self._bind_responsive_card_row(mode_grid, mode_columns, base_threshold=930, gap=9)
-        mode_hint_label = tk.Label(modes, textvariable=self.mode_hint_var, bg=p["panel"], fg=p["muted"],
+        mode_hint_label = self._smart_label(modes, textvariable=self.mode_hint_var, bg=p["panel"], fg=p["muted"],
                                    font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
         mode_hint_label.pack(anchor="w", fill="x", pady=(8, 0))
         self._bind_responsive_wrap(mode_hint_label, max_width=690)
 
         controls = self._panel(page, padx=15, pady=13)
         controls.pack(fill="x", pady=(0, int(12 * scale)))
-        tk.Label(controls, text="Точка и интервал", bg=p["panel"], fg=p["text"],
+        self._smart_label(controls, text="Точка и интервал", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(17)).pack(anchor="w", pady=(0, 9))
         target_area = tk.Frame(controls, bg=p["panel"])
         target_area.pack(fill="x", pady=(0, 8))
         target_left = RoundedFrame(target_area, fill=p["panel_alt"], outside=p["panel"],
                                    outline=p["outline"], radius=11, padx=10, pady=8)
         target_left.pack(side="left", fill="both", expand=True, padx=(0, 7))
-        tk.Label(target_left, text="Точка", bg=p["panel_alt"], fg=p["text"],
+        self._smart_label(target_left, text="Точка", bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(10)).pack(anchor="w")
         target_entry_shell = RoundedFrame(target_left, fill=p["entry"], outside=p["panel_alt"],
                                           outline=p["outline"], radius=9, padx=4, pady=2)
         target_entry_shell.pack(fill="x", pady=(6, 0))
         target_entry = tk.Entry(target_entry_shell, textvariable=self.target_var, state="readonly",
                                 readonlybackground=p["entry"], fg=p["text"], relief="flat",
-                                font=self._ui_font(9), bd=0, highlightthickness=0)
+                                font=self._number_font(9), bd=0, highlightthickness=0)
         target_entry.pack(fill="x", ipady=4)
         target_actions = tk.Frame(target_area, bg=p["panel"])
         target_actions.pack(side="right", fill="y")
@@ -1874,7 +1963,7 @@ class CompanionApp:
         interval_box = RoundedFrame(interval_row, fill=p["panel_alt"], outside=p["panel"],
                                     outline=p["outline"], radius=11, padx=10, pady=8)
         interval_box.pack(side="left", fill="both", expand=True, padx=(0, 7))
-        tk.Label(interval_box, text="Интервал (мс)", bg=p["panel_alt"], fg=p["text"],
+        self._smart_label(interval_box, text="Интервал (мс)", bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(10)).pack(anchor="w")
         interval_entry_shell = RoundedFrame(interval_box, fill=p["entry"], outside=p["panel_alt"],
                                             outline=p["outline"], radius=9, padx=3, pady=2)
@@ -1883,32 +1972,32 @@ class CompanionApp:
             interval_entry_shell, from_=MIN_INTERVAL_MS, to=MAX_INTERVAL_MS, increment=10,
             textvariable=self.interval_var, width=10, justify="center", relief="flat", bd=0,
             bg=p["entry"], fg=p["text"], buttonbackground=p["accent"],
-            font=self._ui_font(11), highlightthickness=0)
+            font=self._number_font(11), highlightthickness=0)
         self.interval_spin.pack(anchor="w", ipady=3)
-        tk.Label(interval_box, text="100 мс ≈ 10 кликов/с", bg=p["panel_alt"], fg=p["muted"],
+        self._smart_label(interval_box, text="100 мс ≈ 10 кликов/с", bg=p["panel_alt"], fg=p["muted"],
                  font=self._ui_font(8)).pack(anchor="w", pady=(4, 0))
         info = RoundedFrame(interval_row, fill=p["panel_alt"], outside=p["panel"],
                             outline=p["outline"], radius=11, padx=10, pady=8)
         info.pack(side="left", fill="both", expand=True)
-        tk.Label(info, text="Глобальная остановка", bg=p["panel_alt"], fg=p["text"],
+        self._smart_label(info, text="Глобальная остановка", bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(10)).pack(anchor="w")
-        tk.Label(info, textvariable=self.hotkey_summary_var, bg=p["panel_alt"], fg=p["button"],
+        self._smart_label(info, textvariable=self.hotkey_summary_var, bg=p["panel_alt"], fg=p["button"],
                  font=self._ui_font(13, "bold")).pack(anchor="w", pady=(7, 0))
 
         state = self._panel(page, padx=15, pady=12)
         state.pack(fill="x", pady=(0, int(10 * scale)))
-        tk.Label(state, text="Состояние", bg=p["panel"], fg=p["text"],
+        self._smart_label(state, text="Состояние", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(16)).pack(anchor="w")
-        tk.Label(state, textvariable=self.status_var, bg=p["panel"], fg=p["text"],
+        self._smart_label(state, textvariable=self.status_var, bg=p["panel"], fg=p["text"],
                  font=self._ui_font(10, "bold")).pack(anchor="w", pady=(8, 2))
-        tk.Label(state, textvariable=self.session_count_var, bg=p["panel"], fg=p["muted"],
+        self._smart_label(state, textvariable=self.session_count_var, bg=p["panel"], fg=p["muted"],
                  font=self._ui_font(9)).pack(anchor="w")
-        state_chest_label = tk.Label(
+        state_chest_label = self._smart_label(
             state, textvariable=self.chest_auto_status_var, bg=p["panel"], fg=p["muted"],
             font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
         state_chest_label.pack(anchor="w", fill="x", pady=(5, 0))
         self._bind_responsive_wrap(state_chest_label, max_width=690)
-        state_help_label = tk.Label(
+        state_help_label = self._smart_label(
             state, text="Автофарм не двигает курсор. Автокликер использует выбранную точку или CDP; активное окно Tappo не требуется.",
             bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=690,
             justify="left", anchor="w")
@@ -1917,92 +2006,132 @@ class CompanionApp:
 
     def _setting_row(self, parent, title: str, description: str = "",
                      right_control_width: int = 115) -> tk.Frame:
+        """Create a setting row with isolated text and control columns."""
         p = self.palette
+        scale = self.ui_scale
         row = RoundedFrame(parent, fill=p["panel_alt"], outside=p["body"],
-                           outline=p["outline"], radius=max(18, int(24 * self.ui_scale)),
-                           padx=int(13 * self.ui_scale), pady=int(3 * self.ui_scale),
+                           outline=p["outline"], radius=max(16, int(22 * scale)),
+                           padx=int(12 * scale), pady=int(8 * scale),
                            border_width=UI_OUTLINE_WIDTH)
-        row.pack(fill="x", pady=int(1 * self.ui_scale))
-        text_box = tk.Frame(row, bg=p["panel_alt"])
-        text_box.pack(side="left", fill="both", expand=True,
-                      padx=(int(34 * self.ui_scale), int(14 * self.ui_scale)))
-        title_label = tk.Label(text_box, text=title, bg=p["panel_alt"], fg=p["text"],
-                               font=self._ui_font(12), justify="left", anchor="w")
+        row.pack(fill="x", pady=int(4 * scale))
+
+        layout = tk.Frame(row, bg=p["panel_alt"])
+        layout.pack(fill="both", expand=True)
+        control_width = max(76, int(right_control_width * scale))
+        layout.grid_columnconfigure(0, weight=1, minsize=80)
+        layout.grid_columnconfigure(1, weight=0, minsize=control_width)
+        layout.grid_rowconfigure(0, weight=1)
+
+        text_box = tk.Frame(layout, bg=p["panel_alt"])
+        text_box.grid(row=0, column=0, sticky="nsew",
+                      padx=(int(8 * scale), int(10 * scale)), pady=int(2 * scale))
+        control_box = tk.Frame(layout, bg=p["panel_alt"])
+        control_box.grid(row=0, column=1, sticky="nsew",
+                         padx=(int(4 * scale), int(2 * scale)), pady=int(2 * scale))
+        row.control_box = control_box
+        row.text_box = text_box
+
+        title_label = self._smart_label(
+            text_box, text=title, bg=p["panel_alt"], fg=p["text"],
+            font=self._ui_font(12), justify="left", anchor="w")
         title_label.pack(anchor="w", fill="x")
         description_label = None
         if description:
-            description_label = tk.Label(text_box, text=description, bg=p["panel_alt"], fg=p["muted"],
-                                         font=self._ui_font(8), wraplength=620,
-                                         justify="left", anchor="w")
-            description_label.pack(anchor="w", fill="x", pady=(2, 0))
-        def update_wrap(event):
-            available = max(160, event.width - int((right_control_width + 48) * self.ui_scale))
-            title_label.configure(wraplength=available)
-            if description_label is not None:
-                description_label.configure(wraplength=available)
-        row.bind("<Configure>", update_wrap, add="+")
+            description_label = self._smart_label(
+                text_box, text=description, bg=p["panel_alt"], fg=p["muted"],
+                font=self._ui_font(8), justify="left", anchor="w")
+            description_label.pack(anchor="w", fill="x", pady=(3, 0))
+
+        def update_wrap(_event=None):
+            try:
+                available = max(80, text_box.winfo_width() - int(6 * scale))
+                title_label.configure(wraplength=available)
+                if description_label is not None:
+                    description_label.configure(wraplength=available)
+            except tk.TclError:
+                pass
+        text_box.bind("<Configure>", update_wrap, add="+")
+        row.bind("<Configure>", lambda _event: text_box.after_idle(update_wrap), add="+")
+        row.after_idle(update_wrap)
         return row
 
     def _make_switch(self, parent, variable: tk.BooleanVar, command) -> tk.Canvas:
-        """Use the original switch silhouettes for the fixed light appearance."""
-        theme_key = self._theme_asset_key()
-        if not hasattr(self, "_switch_images_cache"):
-            self._switch_images_cache = {}
-        if theme_key not in self._switch_images_cache:
-            inactive_path = app_resource_path(f"assets/switches/{theme_key}_inactive.png")
-            active_path = app_resource_path(f"assets/switches/{theme_key}_active.png")
-            if not inactive_path.is_file() or not active_path.is_file():
-                inactive_path = app_resource_path("assets/InactiveButton.png")
-                active_path = app_resource_path("assets/ActiveButton.png")
-            inactive = tk.PhotoImage(file=str(inactive_path))
-            active = tk.PhotoImage(file=str(active_path))
-            # The supplied PNGs are 220×112 (2× export of the 110×56 switch).
-            # Render at their exact half-size: do not stretch or crop the pill.
-            self._switch_images_cache[theme_key] = (
-                inactive.subsample(2, 2),
-                active.subsample(2, 2),
-            )
-        inactive_image, active_image = self._switch_images_cache[theme_key]
-        button = tk.Canvas(parent, width=110, height=56, bg=self.palette["panel_alt"],
-                           bd=0, highlightthickness=0, cursor="hand2", takefocus=True)
-        image_item = button.create_image(0, 0, anchor="nw", image=active_image if variable.get() else inactive_image)
-        # The supplied switch artwork has no state text. Put an explicit label
-        # on top so the setting is understandable without guessing from color.
-        switch_text_color = self.palette["button_text"]
-        text_item = button.create_text(
-            55, 28, text=switch_state_label(variable.get()),
-            fill=switch_text_color, font=self._ui_font(10, "bold"),
-            anchor="center",
-        )
-        button.images = (inactive_image, active_image)
-        def refresh(*_):
+        """Draw an accessible native ON/OFF pill; no PNG switch assets."""
+        scale = self.ui_scale
+        width = max(92, int(112 * scale))
+        height = max(36, int(44 * scale))
+        canvas = tk.Canvas(parent, width=width, height=height,
+                           bg=self.palette["panel_alt"], bd=0, highlightthickness=0,
+                           cursor="hand2", takefocus=True)
+        state = {"hover": False}
+
+        def redraw(_event=None):
+            if not canvas.winfo_exists():
+                return
+            canvas.delete("all")
+            w = max(1, canvas.winfo_width())
+            h = max(1, canvas.winfo_height())
             enabled = bool(variable.get())
-            chosen = active_image if enabled else inactive_image
-            try:
-                button.itemconfigure(image_item, image=chosen)
-                button.itemconfigure(text_item, text=switch_state_label(enabled),
-                                     font=self._ui_font(10, "bold"))
-            except tk.TclError:
-                pass
+            p = self.palette
+            inset = max(1.0, 1.2 * scale)
+            left, top, right, bottom = inset, inset, w - inset, h - inset
+            radius = (bottom - top) / 2
+            track_fill = p["accent"] if enabled else p["panel"]
+            track_outline = p["button"] if state["hover"] else p["accent_edge"]
+            # Three touching native primitives create a true capsule without
+            # PNG assets, diagonal joins or antialiasing gaps at the corners.
+            canvas.create_rectangle(left + radius, top, right - radius, bottom,
+                                   fill=track_fill, outline="", tags="track")
+            canvas.create_oval(left, top, left + 2 * radius, bottom,
+                               fill=track_fill, outline="", tags="track")
+            canvas.create_oval(right - 2 * radius, top, right, bottom,
+                               fill=track_fill, outline="", tags="track")
+            canvas.create_line(left + radius, top, right - radius, top,
+                               fill=track_outline, width=max(1.0, 1.3 * scale))
+            canvas.create_line(left + radius, bottom, right - radius, bottom,
+                               fill=track_outline, width=max(1.0, 1.3 * scale))
+            canvas.create_arc(left, top, left + 2 * radius, bottom,
+                              start=90, extent=180, style="arc", outline=track_outline,
+                              width=max(1.0, 1.3 * scale))
+            canvas.create_arc(right - 2 * radius, top, right, bottom,
+                              start=270, extent=180, style="arc", outline=track_outline,
+                              width=max(1.0, 1.3 * scale))
+            knob_r = max(10.0, (bottom - top) * 0.34)
+            knob_x = right - radius if enabled else left + radius
+            knob_y = h / 2
+            canvas.create_oval(knob_x - knob_r, knob_y - knob_r,
+                               knob_x + knob_r, knob_y + knob_r,
+                               fill=p["button"], outline=p["outline"],
+                               width=max(1.0, 1.0 * scale))
+            label_x = left + (right - left) * (0.72 if not enabled else 0.28)
+            canvas.create_text(label_x, h / 2, text=switch_state_label(enabled),
+                               fill=p["button"], font=self._ui_font(8, "bold"),
+                               anchor="center")
+
         def toggle(_event=None):
             variable.set(not bool(variable.get()))
             command()
             return "break"
-        trace_id = variable.trace_add("write", refresh)
+
+        trace_id = variable.trace_add("write", lambda *_: redraw())
         def release_trace(event):
-            if event.widget is button:
+            if event.widget is canvas:
                 try:
                     variable.trace_remove("write", trace_id)
                 except (tk.TclError, AttributeError):
                     pass
-        button.bind("<Destroy>", release_trace, add="+")
-        button.bind("<Button-1>", toggle)
-        button.bind("<Key-Return>", toggle)
-        button.bind("<Key-space>", toggle)
-        button.bind("<FocusIn>", lambda _event: button.configure(highlightthickness=1,
-                                                                      highlightbackground=self.palette["accent_edge"]))
-        button.bind("<FocusOut>", lambda _event: button.configure(highlightthickness=0))
-        return button
+        canvas.bind("<Destroy>", release_trace, add="+")
+        canvas.bind("<Configure>", redraw, add="+")
+        canvas.bind("<Button-1>", toggle)
+        canvas.bind("<Key-Return>", toggle)
+        canvas.bind("<Key-space>", toggle)
+        canvas.bind("<Enter>", lambda _event: (state.__setitem__("hover", True), redraw()))
+        canvas.bind("<Leave>", lambda _event: (state.__setitem__("hover", False), redraw()))
+        canvas.bind("<FocusIn>", lambda _event: canvas.configure(
+            highlightthickness=1, highlightbackground=self.palette["accent_edge"]))
+        canvas.bind("<FocusOut>", lambda _event: canvas.configure(highlightthickness=0))
+        canvas.after_idle(redraw)
+        return canvas
 
     def _build_settings_page(self, page: tk.Frame) -> None:
         p = self.palette
@@ -2013,8 +2142,8 @@ class CompanionApp:
             "Выбери клавишу или сочетание Ctrl/Alt/Shift. «По умолчанию» возвращает End.",
             right_control_width=205,
         )
-        hotkey_actions = tk.Frame(hotkey, bg=p["panel_alt"])
-        hotkey_actions.pack(side="right", padx=(8, 0))
+        hotkey_actions = tk.Frame(hotkey.control_box, bg=p["panel_alt"])
+        hotkey_actions.pack(anchor="e", pady=2)
         self.hotkey_reset_button = RoundedButton(
             hotkey_actions, text="По умолчанию", command=self._reset_hotkey,
             bg=p["panel"], fg=p["text"], activebackground=p["accent"], outside=p["panel_alt"],
@@ -2025,7 +2154,7 @@ class CompanionApp:
             hotkey_actions, textvariable=self.hotkey_display_var, command=self._choose_hotkey,
             bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel_alt"],
             outline=p["outline"], radius=12, padx=16, pady=7, cursor="hand2",
-            font=self._ui_font(10, "bold"))
+            font=self._ui_font(10, "bold"), number_font=self._number_font(10, "bold"))
         self.hotkey_button.pack(side="left")
 
         scale_row = self._setting_row(
@@ -2033,52 +2162,86 @@ class CompanionApp:
             "Размер элементов автоматически подстраивается под окно в диапазоне 85–125%.",
             right_control_width=92,
         )
-        self.auto_scale_value_label = tk.Label(
-            scale_row, text=f"{round(self.ui_scale * 100)}%",
-            bg=p["panel_alt"], fg=p["button"], font=self._ui_font(11, "bold"),
+        self.auto_scale_value_label = self._smart_label(
+            scale_row.control_box, text=f"{round(self.ui_scale * 100)}%",
+            bg=p["panel_alt"], fg=p["button"], font=self._number_font(11, "bold"),
         )
-        self.auto_scale_value_label.pack(side="right", padx=(8, 5))
+        self.auto_scale_value_label.pack(anchor="e", padx=(4, 4), pady=2)
 
         row = self._setting_row(page, "Запускать Companion вместе с Windows",
-                                "Добавляет Companion в Автозагрузку Windows.")
-        self.autostart_check = self._make_switch(row, self.autostart_var, self._on_autostart_change)
-        self.autostart_check.pack(side="right", padx=(0, 2))
+                                "Добавляет Companion в Автозагрузку Windows.", right_control_width=118)
+        self.autostart_check = self._make_switch(row.control_box, self.autostart_var, self._on_autostart_change)
+        self.autostart_check.pack(anchor="e", padx=(0, 2), pady=2)
 
         row = self._setting_row(page, "Автоматически запускать выбранный режим",
-                                "После авторизации в Tappo включит последний выбранный режим.")
-        self.auto_farm_switch = self._make_switch(row, self.auto_farm_on_start_var,
+                                "После авторизации в Tappo включит последний выбранный режим.", right_control_width=118)
+        self.auto_farm_switch = self._make_switch(row.control_box, self.auto_farm_on_start_var,
                                                    self._on_auto_farm_start_change)
-        self.auto_farm_switch.pack(side="right", padx=(0, 2))
+        self.auto_farm_switch.pack(anchor="e", padx=(0, 2), pady=2)
 
-        language = self._setting_row(page, "Язык интерфейса", "Сейчас доступен русский язык.")
-        language_combo_shell = RoundedFrame(language, fill=p["panel_alt"], outside=p["panel_alt"],
+        language = self._setting_row(page, "Язык интерфейса", "Сейчас доступен русский язык.",
+                                     right_control_width=160)
+        language_combo_shell = RoundedFrame(language.control_box, fill=p["panel_alt"], outside=p["panel_alt"],
                                             outline=p["outline"], radius=10, padx=3, pady=2)
-        language_combo_shell.pack(side="right", padx=(8, 2))
+        language_combo_shell.pack(fill="x", expand=True, padx=(0, 0), pady=2)
         self.language_combo = ttk.Combobox(language_combo_shell, textvariable=self.language_var,
                                            values=("Русский",), state="readonly", width=14)
         self.language_combo.pack(fill="x")
         self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
 
         tappo = self._setting_row(page, "Путь к WuwaTappo.exe",
-                                  "Исполняемый файл оригинального Tappo")
-        self.tappo_path_label = tk.Label(tappo, text=self.tappo_exe_path or "Файл ещё не выбран",
-                                         bg=p["panel_alt"], fg=p["muted"], font=self._ui_font(8),
-                                         wraplength=290, justify="right", anchor="e")
-        self.tappo_path_label.pack(side="right", padx=(6, 8))
-        RoundedButton(tappo, text="Выбрать файл…", command=self.choose_tappo_executable,
-                  bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel_alt"], outline=p["accent_edge"], radius=12,
-                  font=self._ui_font(9), padx=10, pady=6, cursor="hand2").pack(side="right")
+                                  "Исполняемый файл оригинального Tappo", right_control_width=205)
+        path_controls = tk.Frame(tappo.control_box, bg=p["panel_alt"], height=int(96 * self.ui_scale))
+        path_controls.pack(fill="x", expand=True, padx=(0, 0), pady=(2, 2))
+        path_controls.pack_propagate(False)
+        RoundedButton(path_controls, text="Выбрать файл…", command=self.choose_tappo_executable,
+                      bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
+                      outside=p["panel_alt"], outline=p["accent_edge"], radius=12,
+                      font=self._ui_font(9), padx=10, pady=6, cursor="hand2").pack(
+                          anchor="e", fill="x")
+        self.tappo_path_label = self._smart_label(
+            path_controls, text=self.tappo_exe_path or "Файл ещё не выбран",
+            bg=p["panel_alt"], fg=p["muted"], font=self._ui_font(8),
+            wraplength=max(100, int(180 * self.ui_scale)), justify="right", anchor="e")
+        self.tappo_path_label.pack(anchor="e", fill="x", pady=(4, 0))
+        path_controls.bind("<Configure>", lambda e: self.tappo_path_label.configure(
+            wraplength=max(100, e.width - int(8 * self.ui_scale))), add="+")
+
+        update_row = self._setting_row(
+            page, "Обновления Companion",
+            "Проверяет последний стабильный релиз на GitHub. Ничего не скачивается без твоего согласия.",
+            right_control_width=180,
+        )
+        update_controls = tk.Frame(update_row.control_box, bg=p["panel_alt"])
+        update_controls.pack(fill="x", expand=True, padx=(0, 0), pady=2)
+        self.manual_update_button = RoundedButton(
+            update_controls, text="Проверить обновления", command=self._manual_update_check,
+            bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
+            outside=p["panel_alt"], outline=p["accent_edge"], radius=12,
+            padx=10, pady=7, font=self._ui_font(8, "bold"), cursor="hand2")
+        self.manual_update_button.pack(fill="x", expand=True)
+        self.update_check_status_label = self._smart_label(
+            update_controls, textvariable=self.update_check_status_var,
+            bg=p["panel_alt"], fg=p["muted"], font=self._ui_font(7),
+            wraplength=max(115, int(170 * self.ui_scale)), justify="right", anchor="e")
+        self.update_check_status_label.pack(fill="x", pady=(4, 0))
+        update_controls.bind("<Configure>", lambda e: self.update_check_status_label.configure(
+            wraplength=max(100, e.width - int(6 * self.ui_scale))), add="+")
 
         safety = self._panel(page, padx=13, pady=11)
         safety.pack(fill="x", pady=(10, 0))
-        tk.Label(safety, text="Подключение и безопасность", bg=p["panel"], fg=p["text"],
+        self._smart_label(safety, text="Подключение и безопасность", bg=p["panel"], fg=p["text"],
                  font=self._ui_font(15)).pack(anchor="w")
-        tk.Label(safety, text="CDP-порт временный и локальный. Пока Tappo открыт, другие программы на этом компьютере потенциально могут обратиться к нему: отдельной фильтрации приложений в этой версии пока нет.",
-                 bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
-                 justify="left", anchor="w").pack(anchor="w", fill="x", pady=(5, 8))
-        tk.Label(safety, text="Очистка удаляет только зависшую старую запись CDP после сбоя и доступна при полностью закрытом Tappo. Путь к WuwaTappo.exe и остальные настройки Companion сохраняются.",
-                 bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
-                 justify="left", anchor="w").pack(anchor="w", fill="x", pady=(5, 8))
+        safety_privacy = self._smart_label(safety, text="CDP-порт временный и локальный. Пока Tappo открыт, другие программы на этом компьютере потенциально могут обратиться к нему: отдельной фильтрации приложений в этой версии пока нет.",
+                                  bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
+                                  justify="left", anchor="w")
+        safety_privacy.pack(anchor="w", fill="x", pady=(5, 8))
+        self._bind_responsive_wrap(safety_privacy, max_width=690, horizontal_inset=10)
+        safety_cleanup = self._smart_label(safety, text="Очистка удаляет только зависшую старую запись CDP после сбоя и доступна при полностью закрытом Tappo. Путь к WuwaTappo.exe и остальные настройки Companion сохраняются.",
+                                  bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
+                                  justify="left", anchor="w")
+        safety_cleanup.pack(anchor="w", fill="x", pady=(5, 8))
+        self._bind_responsive_wrap(safety_cleanup, max_width=690, horizontal_inset=10)
         self.legacy_cleanup_button_settings = RoundedButton(
             safety, text="Проверить и очистить зависшую запись CDP",
             command=self.cleanup_legacy_cdp_setup, bg=p["panel_alt"], fg=p["warning"],
@@ -2164,11 +2327,13 @@ class CompanionApp:
             page.pack_forget()
         self.pages[name].pack(fill="both", expand=True)
         for key, button in self.nav_buttons.items():
-            button.configure(bg=self.palette["sidebar"], fg=self.palette["button_text"],
-                             image=self._nav_icon(key, False),
-                             activebackground=self.palette["sidebar"],
-                             activeforeground=self.palette["button_text"],
-                             font=self._ui_font(14, "bold" if key == name else "normal"))
+            selected = key == name
+            button.configure(bg=self.palette["accent"] if selected else self.palette["sidebar"],
+                             fg=self.palette["button"] if selected else self.palette["button_text"],
+                             image=self._nav_icon(key, selected),
+                             activebackground=self.palette["accent"] if selected else self.palette["sidebar"],
+                             activeforeground=self.palette["button"] if selected else self.palette["button_text"],
+                             font=self._ui_font(14, "bold" if selected else "normal"))
         if name in {"home", "auto"}:
             self.action_footer.pack(fill="x", side="bottom")
         else:
@@ -2536,6 +2701,61 @@ class CompanionApp:
             self.auto_farm_start_scheduled = True
             self.root.after(700, self._run_pending_auto_farm_start)
 
+    def _manual_update_check(self) -> None:
+        """Run an explicit user-requested GitHub check and show its result in Settings."""
+        if self.closing or self._manual_update_check_busy:
+            return
+        self._manual_update_check_busy = True
+        self.update_check_status_var.set("Проверяю GitHub…")
+        if self.manual_update_button is not None:
+            self.manual_update_button.configure(state="disabled", text="Проверка…")
+        threading.Thread(target=self._manual_update_check_worker,
+                         name="GitHubManualUpdateCheck", daemon=True).start()
+
+    def _manual_update_check_worker(self) -> None:
+        try:
+            latest = fetch_latest_release(
+                GITHUB_REPOSITORY, timeout=UPDATE_CHECK_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            message = str(exc)
+            try:
+                self.root.after(0, self._finish_manual_update_error, message)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+        try:
+            self.root.after(0, self._finish_manual_update_success, latest)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _finish_manual_update_error(self, message: str) -> None:
+        if self.closing:
+            return
+        self._manual_update_check_busy = False
+        if self.manual_update_button is not None:
+            self.manual_update_button.configure(state="normal", text="Проверить обновления")
+        self.update_check_status_var.set(message)
+        write_launch_log(f"Ручная проверка GitHub не удалась: {message}")
+
+    def _finish_manual_update_success(self, latest: LatestRelease) -> None:
+        if self.closing:
+            return
+        self._manual_update_check_busy = False
+        if self.manual_update_button is not None:
+            self.manual_update_button.configure(state="normal", text="Проверить обновления")
+        try:
+            newer = is_newer_version(latest.version, VERSION)
+        except ValueError as exc:
+            self.update_check_status_var.set(f"Некорректная версия релиза: {exc}")
+            return
+        if newer:
+            self.update_check_status_var.set(f"Доступна версия {latest.version}")
+            self._show_update_offer(latest)
+        else:
+            self.update_check_status_var.set(f"Обновлений нет · последняя {latest.version}")
+            write_launch_log(f"Ручная проверка GitHub: установлена последняя версия {VERSION}")
+
     def _start_update_check(self) -> None:
         """Start one non-blocking check for a newer stable GitHub release."""
         if self.closing or self._update_check_started:
@@ -2556,11 +2776,13 @@ class CompanionApp:
                 GITHUB_REPOSITORY,
                 timeout=UPDATE_CHECK_TIMEOUT_SECONDS,
             )
-        except Exception:
+        except Exception as exc:
             # Update checking is best-effort. Offline mode, rate limits, DNS,
             # and GitHub downtime must not prevent normal Companion startup.
+            write_launch_log(f"Автопроверка GitHub не выполнена: {exc}")
             return
         if release is None:
+            write_launch_log(f"Автопроверка GitHub: установлена последняя версия {VERSION}")
             return
         try:
             self.root.after(0, self._show_update_offer, release)
@@ -3334,9 +3556,9 @@ class CompanionApp:
 
         panel = tk.Frame(overlay, bg="#ffffff", padx=24, pady=16)
         panel.place(relx=0.5, rely=0.08, anchor="n")
-        tk.Label(panel, text="Кликни по области питомца Wuwa Tappo",
+        self._smart_label(panel, text="Кликни по области питомца Wuwa Tappo",
                  bg="#ffffff", fg="#172235", font=("Segoe UI", 15, "bold")).pack()
-        tk.Label(panel, text="Esc — отмена выбора",
+        self._smart_label(panel, text="Esc — отмена выбора",
                  bg="#ffffff", fg="#667085", font=("Segoe UI", 10)).pack(pady=(5, 0))
 
         def capture(_event=None) -> None:
@@ -3413,13 +3635,13 @@ class CompanionApp:
         outer = RoundedFrame(dialog, fill=p["panel"], outside=p["body"],
                              outline=p["outline"], radius=18, padx=18, pady=16)
         outer.pack(fill="both", expand=True, padx=9, pady=9)
-        tk.Label(outer, text="Нажми нужную клавишу или комбинацию",
+        self._smart_label(outer, text="Нажми нужную клавишу или комбинацию",
                  bg=p["panel"], fg=p["text"], font=self._ui_font(12, "bold"),
                  wraplength=330, justify="center").pack(fill="x")
         capture_var = tk.StringVar(value="Ожидаю нажатие…")
-        tk.Label(outer, textvariable=capture_var, bg=p["panel_alt"], fg=p["button"],
+        self._smart_label(outer, textvariable=capture_var, bg=p["panel_alt"], fg=p["button"],
                  font=self._ui_font(16, "bold"), padx=12, pady=12).pack(fill="x", pady=(12, 8))
-        tk.Label(outer, text="Можно использовать Ctrl, Alt или Shift. Esc — отмена.",
+        self._smart_label(outer, text="Можно использовать Ctrl, Alt или Shift. Esc — отмена.",
                  bg=p["panel"], fg=p["muted"], font=self._ui_font(8),
                  wraplength=330, justify="center").pack(fill="x")
 

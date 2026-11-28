@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+(\.\d+){0,2}$')]
     [string]$Version
@@ -35,17 +35,23 @@ Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $sourceZip -Compr
 $patchStage = Join-Path $dist "WuwaTappo_Companion_v$Version`_Update"
 New-Item -ItemType Directory -Path $patchStage -Force | Out-Null
 $patchItems = @(
+    'assets', 'fonts',
     'wuwa_tappo_companion.py', 'update_checker.py', 'VERSION.txt',
-    'README_RU.txt', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
+    'README_RU.txt', 'README.md', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
-    'tests/test_ui_preferences.py'
+    'tests/test_ui_preferences.py', 'tests/test_elevation_helpers.py',
+    'Build_EXE.bat', 'scripts/package_release.ps1'
 )
 foreach ($item in $patchItems) {
     $path = Join-Path $root $item
     $destination = Join-Path $patchStage $item
     $parent = Split-Path -Parent $destination
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    Copy-Item -LiteralPath $path -Destination $destination -Force
+    if (Test-Path -LiteralPath $path -PathType Container) {
+        Copy-Item -LiteralPath $path -Destination $destination -Recurse -Force
+    } else {
+        Copy-Item -LiteralPath $path -Destination $destination -Force
+    }
 }
 $updateZip = Join-Path $dist "WuwaTappo_Companion_v$Version`_Update.zip"
 Compress-Archive -Path (Join-Path $patchStage '*') -DestinationPath $updateZip -CompressionLevel Optimal

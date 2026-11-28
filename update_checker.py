@@ -76,8 +76,19 @@ def fetch_latest_release(
     try:
         with open_request(request, timeout=timeout) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"Не удалось проверить GitHub: {exc}") from exc
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(
+                "GitHub не нашёл опубликованный стабильный релиз. "
+                "В Mirage0125/WuwaTappoCompanion пока нет Release с тегом vX.Y.Z."
+            ) from exc
+        if exc.code == 403:
+            raise RuntimeError(
+                "GitHub временно ограничил запросы к API. Повтори проверку позже."
+            ) from exc
+        raise RuntimeError(f"GitHub вернул HTTP {exc.code}: {exc.reason}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Не удалось подключиться к GitHub: {exc}") from exc
 
     if len(raw) > _MAX_RESPONSE_BYTES:
         raise RuntimeError("Ответ GitHub превышает допустимый размер")

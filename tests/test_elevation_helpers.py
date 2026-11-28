@@ -130,11 +130,23 @@ class ElevationHelperTests(unittest.TestCase):
         self.assertNotIn("$registryRoot.DeleteSubKey($candidate, $false)", text)
         self.assertIn("$key.DeleteValue($valueName, $false)", text)
 
-    def test_custom_russian_font_is_preferred_when_available(self):
+    def test_custom_font_families_are_discovered_separately(self):
+        self.assertEqual(
+            companion.discover_font_families(["Segoe UI", "Faberge", "LaguSans-Regular"]),
+            ("Faberge", "LaguSans-Regular"),
+        )
+        self.assertEqual(companion.discover_font_families(["Segoe UI"]), (None, None))
+        self.assertEqual(
+            companion.font_for_label_text(("Faberge", 12, "bold"), "Lagu Sans", "Баланс: 12345"),
+            ("Lagu Sans", 12, "bold"),
+        )
+        self.assertEqual(
+            companion.font_for_label_text(("Faberge", 12, "bold"), "Lagu Sans", "Баланс"),
+            ("Faberge", 12, "bold"),
+        )
         source = companion.app_resource_path("wuwa_tappo_companion.py").read_text(encoding="utf-8-sig")
-        self.assertIn('preferred = ("Faberge", "LaguSans-Regular", "Lagu Sans")', source)
-        self.assertIn('selected = next((family for family in preferred if family in after), None)', source)
-        self.assertIn('FR_PRIVATE', source)
+        self.assertIn("AddFontResourceExW", source)
+        self.assertIn("FR_PRIVATE", source)
 
     def test_cleanup_script_refuses_to_remove_cdp_value_while_tappo_runs(self):
         script = companion.app_resource_path("Cleanup_Legacy_CDP.ps1")
