@@ -258,5 +258,20 @@ class AutomaticUpdateTests(unittest.TestCase):
                 )
 
 
+
+    def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "scripts" / "auto_update.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("$tappo = Get-CimInstance", source)
+        self.assertNotIn("Wuwa Tappo всё ещё запущен", source)
+        self.assertIn("$restartProcess = Start-Companion", source)
+
+    def test_exe_updater_restarts_new_build_and_restores_old_build_on_failure(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "scripts" / "auto_update_exe.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$restartProcess = Start-Process -FilePath $TargetExePath", source)
+        self.assertIn("Предыдущий EXE восстановлен из резервной копии", source)
+        self.assertIn("Запущена текущая версия Companion после ошибки", source)
+
 if __name__ == "__main__":
     unittest.main()

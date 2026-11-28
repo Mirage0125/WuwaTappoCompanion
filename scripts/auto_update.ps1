@@ -59,8 +59,9 @@ try {
         Start-Sleep -Milliseconds 500
     }
 
-    $tappo = Get-CimInstance Win32_Process -Filter "Name='WuwaTappo.exe' OR Name='Wuwa Tappo.exe'" -ErrorAction SilentlyContinue
-    if ($tappo) { throw 'Wuwa Tappo всё ещё запущен. Обновление отложено; закрой Tappo и запусти Companion снова.' }
+    # Wuwa Tappo is a separate application and may remain open while Companion
+    # files are replaced. The restarted Companion restores it through its
+    # elevated launcher when the pre-update settings requested a restart.
 
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)

@@ -148,5 +148,81 @@ class ExternalTappoRestartTests(unittest.TestCase):
 
 
 
+    def test_language_combobox_ignores_mouse_wheel(self):
+        from pathlib import Path
+        source = Path(companion.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.language_combo.bind("<MouseWheel>", lambda _event: "break")', source)
+        self.assertIn('self.language_combo.bind("<Button-4>", lambda _event: "break")', source)
+        self.assertIn('self.language_combo.bind("<Button-5>", lambda _event: "break")', source)
+
+
+class TappoUpdateResumeTests(unittest.TestCase):
+    class FakeVar:
+        def __init__(self, value=None):
+            self.value = value
+        def get(self):
+            return self.value
+        def set(self, value):
+            self.value = value
+
+    def make_app(self, auto_farm=False):
+        app = SimpleNamespace(
+            closing=False,
+            _restart_tappo_after_update_pending=True,
+            auto_farm_on_start_var=self.FakeVar(auto_farm),
+            auto_farm_start_pending=False,
+            launch_pending=False,
+            cdp_status_var=self.FakeVar(""),
+            _save_settings=mock.Mock(),
+            launch_tappo=mock.Mock(),
+            dialogs=SimpleNamespace(showwarning=mock.Mock()),
+            root=object(),
+        )
+        def launch(**kwargs):
+            app.launch_pending = True
+        app.launch_tappo.side_effect = launch
+        return app
+
+    def test_resume_restarts_existing_tappo_and_preserves_auto_farm_choice(self):
+        app = self.make_app(auto_farm=True)
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[123, 456]):
+            with mock.patch.object(companion, "is_tappo_running", return_value=True):
+                with mock.patch.object(companion, "write_launch_log"):
+                    companion.CompanionApp._resume_tappo_after_update(app)
+        app.launch_tappo.assert_called_once_with(close_existing_process_ids=[123, 456])
+        self.assertTrue(app.auto_farm_start_pending)
+        self.assertFalse(app._restart_tappo_after_update_pending)
+        app._save_settings.assert_called_once_with()
+
+    def test_resume_launches_tappo_if_it_closed_during_update(self):
+        app = self.make_app(auto_farm=False)
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[]):
+            with mock.patch.object(companion, "is_tappo_running", return_value=False):
+                with mock.patch.object(companion, "write_launch_log"):
+                    companion.CompanionApp._resume_tappo_after_update(app)
+        app.launch_tappo.assert_called_once_with()
+        self.assertFalse(app.auto_farm_start_pending)
+        self.assertFalse(app._restart_tappo_after_update_pending)
+        app._save_settings.assert_called_once_with()
+
+    def test_resume_does_not_guess_when_running_tappo_pid_is_unavailable(self):
+        app = self.make_app(auto_farm=True)
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[]):
+            with mock.patch.object(companion, "is_tappo_running", return_value=True):
+                with mock.patch.object(companion, "write_launch_log"):
+                    companion.CompanionApp._resume_tappo_after_update(app)
+        app.launch_tappo.assert_not_called()
+        app.dialogs.showwarning.assert_called_once()
+        self.assertTrue(app._restart_tappo_after_update_pending)
+        self.assertFalse(app.auto_farm_start_pending)
+
+    def test_update_remembers_tappo_process_before_companion_exits(self):
+        app = SimpleNamespace(tappo_running=False, _restart_tappo_after_update_pending=False)
+        with mock.patch.object(companion, "is_tappo_running", return_value=True):
+            with mock.patch.object(companion, "write_launch_log"):
+                companion.CompanionApp._remember_tappo_for_update_restart(app)
+        self.assertTrue(app._restart_tappo_after_update_pending)
+
+
 if __name__ == "__main__":
     unittest.main()
