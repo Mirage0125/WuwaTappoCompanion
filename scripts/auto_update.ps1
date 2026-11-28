@@ -36,9 +36,6 @@ $resultCode = 0
 
 try {
     Write-UpdateLog "PowerShell installer started; PID=$PID"
-    $readyParent = Split-Path -Parent $ReadyPath
-    if ($readyParent) { New-Item -ItemType Directory -Path $readyParent -Force | Out-Null }
-    [System.IO.File]::WriteAllText($ReadyPath, "ready", [System.Text.Encoding]::UTF8)
 
     $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
     $ArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
@@ -48,6 +45,12 @@ try {
     if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { throw "Архив обновления не найден: $ArchivePath" }
     if (-not (Test-Path -LiteralPath $RestartPython -PathType Leaf)) { throw "Интерпретатор Python не найден: $RestartPython" }
     if (-not (Test-Path -LiteralPath $RestartScript -PathType Leaf)) { throw "Файл запуска Companion не найден: $RestartScript" }
+
+    # Signal readiness only after the installer has validated every launch path.
+    $readyParent = Split-Path -Parent $ReadyPath
+    if ($readyParent) { New-Item -ItemType Directory -Path $readyParent -Force | Out-Null }
+    [System.IO.File]::WriteAllText($ReadyPath, "ready", [System.Text.Encoding]::UTF8)
+    Write-UpdateLog "Installer preflight passed; waiting for Companion shutdown"
 
     Write-UpdateLog "Ожидаю завершения Companion PID=$ParentProcessId"
     $deadline = (Get-Date).AddSeconds(180)
