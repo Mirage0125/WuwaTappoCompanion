@@ -58,7 +58,10 @@ jobs:
           tag_name: v${{ env.RELEASE_VERSION }}
           target_commitish: main
           name: ${{ env.RELEASE_NAME }}
+          body: |
+            <img width="1024" height="1024" alt="icon" src="https://github.com/user-attachments/assets/2728a9cb-b944-4fc7-b4c0-8b16d5ea07ce" />
           generate_release_notes: true
+          draft: false
           files: |
             dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Source.zip
             dist/WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Source.zip.sha256
