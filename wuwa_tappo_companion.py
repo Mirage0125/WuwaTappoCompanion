@@ -4030,6 +4030,7 @@ class CompanionApp:
         ready_since = {"lower": None, "upper": None}
         observed_state = {"lower": None, "upper": None}
         paused_sides = set()
+        awaiting_reset = set()
         last_status = ""
 
         def report(message: str, *, log_event: bool = False) -> None:
@@ -4086,6 +4087,10 @@ class CompanionApp:
                     attempts[pending_side] = 0
                     last_attempt[pending_side] = 0.0
                     paused_sides.discard(pending_side)
+                    if pending_chest.get("state") == "ready":
+                        # The global consumed counter is evidence of a spend, but
+                        # this slot must still leave READY before another click.
+                        awaiting_reset.add(pending_side)
                     report(
                         tappo_cdp.format_chest_collection_status(
                             pending_side, "success", detail=confirmation
@@ -4192,12 +4197,18 @@ class CompanionApp:
                         attempts[side] = 0
                         last_attempt[side] = 0.0
                         paused_sides.discard(side)
+                    awaiting_reset.discard(side)
 
             # At most one collection request may be dispatched in each pass.
             for side in ("lower", "upper"):
                 chest_value = state.get(f"{side}_chest")
                 chest = chest_value if isinstance(chest_value, dict) else {}
                 if chest.get("state") != "ready":
+                    continue
+                if side in awaiting_reset:
+                    report(
+                        f"{self._side_title(side).capitalize()} · Tappo списал клики, жду обновления таймера"
+                    )
                     continue
                 if ready_since[side] is None or now - ready_since[side] < CHEST_READY_GRACE_SECONDS:
                     continue
@@ -4259,7 +4270,8 @@ class CompanionApp:
                             "error",
                             attempt=attempt_number,
                             maximum=CHEST_MAX_ATTEMPTS,
-                            detail="ошибка связи; проверяю, не принял ли Tappo нажатие",
+                            detail=("ошибка связи: " + " ".join(str(exc).split())[:70]
+                                    + "; проверяю, не принял ли Tappo нажатие"),
                         ),
                         log_event=True,
                     )
