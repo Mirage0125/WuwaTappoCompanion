@@ -1542,6 +1542,7 @@ class CompanionApp:
         self.update_check_status_var = self._localized_var("Автопроверка при запуске")
         self._manual_update_check_busy = False
         self.manual_update_button = None
+        self.restart_companion_button = None
         self.auto_install_updates_switch = None
         self._pending_update_release: Optional[LatestRelease] = None
         self._pending_update_archive: Optional[Path] = None
@@ -2701,6 +2702,13 @@ class CompanionApp:
             outside=p["panel_alt"], outline=p["accent_edge"], radius=12,
             padx=10, pady=7, font=self._ui_font(8, "bold"), cursor="hand2")
         self.manual_update_button.pack(fill="x", expand=True)
+        self.restart_companion_button = RoundedButton(
+            update_controls, text=self._t("Перезагрузить компаньона"),
+            command=self._restart_companion,
+            bg=p["panel"], fg=p["text"], activebackground=p["accent"],
+            outside=p["panel_alt"], outline=p["outline"], radius=12,
+            padx=10, pady=7, font=self._ui_font(8, "bold"), cursor="hand2")
+        self.restart_companion_button.pack(fill="x", expand=True, pady=(4, 0))
         self.update_check_status_label = self._smart_label(
             update_controls, textvariable=self.update_check_status_var,
             bg=p["panel_alt"], fg=p["muted"], font=self._ui_font(7),
@@ -3232,6 +3240,135 @@ class CompanionApp:
             self.auto_farm_start_scheduled = True
             self.root.after(700, self._run_pending_auto_farm_start)
 
+    def _restart_companion(self) -> None:
+        """Restart Companion now, applying a verified pending update when available."""
+        if self.closing:
+            return
+        if self._update_install_started:
+            self.update_check_status_var.set("Установщик уже запущен · Companion закроется после проверки готовности")
+            return
+        if self._manual_update_check_busy or self._update_download_busy:
+            self.update_check_status_var.set("Сначала дождись завершения проверки или загрузки обновления")
+            return
+        if self.launch_pending or self.external_tappo_restart_pending:
+            self.update_check_status_var.set("Дождись завершения запуска или перезапуска Wuwa Tappo")
+            return
+
+        active = bool(self.running)
+        prompt = (
+            "Сейчас работает автофарм. Перезапустить Companion и остановить текущую операцию?"
+            if active else
+            "Перезапустить Companion сейчас? Открытый Wuwa Tappo останется запущенным."
+        )
+        if not self.dialogs.askyesno(
+            "Перезагрузка Companion",
+            self._t(prompt),
+            parent=self.root,
+            default=messagebox.NO,
+        ):
+            return
+
+        if active:
+            self.stop(show_message=False)
+
+        # A manual restart is an explicit choice to install an already downloaded
+        # and checksum-verified update, even when automatic installation is off.
+        if (
+            self._pending_update_release is not None
+            and self._pending_exe_update is not None
+            and self._pending_exe_update.is_file()
+            and getattr(sys, "frozen", False)
+        ):
+            self._try_install_pending_exe_update(force_manual=True)
+            return
+        if (
+            self._pending_update_release is not None
+            and self._pending_update_archive is not None
+            and self._pending_update_archive.is_file()
+            and not getattr(sys, "frozen", False)
+        ):
+            self._try_install_pending_update(force_manual=True)
+            return
+
+        self._start_companion_process_restart()
+
+    def _start_companion_process_restart(self) -> None:
+        """Start a small helper that relaunches this exact install after this PID exits."""
+        helper = app_resource_path("scripts/restart_companion.ps1")
+        if not helper.is_file():
+            message = "В комплекте приложения отсутствует scripts/restart_companion.ps1"
+            self.update_check_status_var.set(message)
+            self.dialogs.showerror("Не удалось перезапустить Companion", message, parent=self.root)
+            write_launch_log(message)
+            return
+
+        executable = Path(sys.executable).resolve()
+        working_directory = (
+            executable.parent if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parent
+        )
+        restart_arguments = (
+            list(sys.argv[1:]) if getattr(sys, "frozen", False)
+            else [str(Path(__file__).resolve()), *sys.argv[1:]]
+        )
+        argument_line = subprocess.list2cmdline(restart_arguments)
+        helper_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_Restart_"))
+        ready_path = helper_dir / "restart.ready"
+        log_path = settings_path().parent / "restart-companion.log"
+        arguments = [
+            "powershell.exe", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-File", str(helper),
+            "-ParentProcessId", str(os.getpid()),
+            "-ExecutablePath", str(executable),
+            "-WorkingDirectory", str(working_directory),
+            "-ArgumentLine", argument_line,
+            "-ReadyPath", str(ready_path),
+            "-LogPath", str(log_path),
+        ]
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        process = None
+        try:
+            self._save_settings()
+            process = subprocess.Popen(
+                arguments,
+                cwd=str(working_directory),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creation_flags,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not ready_path.is_file():
+                exit_code = process.poll()
+                if exit_code is not None:
+                    raise RuntimeError(
+                        f"PowerShell-helper завершился до подтверждения запуска (код {exit_code})"
+                    )
+                time.sleep(0.05)
+            if not ready_path.is_file():
+                raise RuntimeError("PowerShell-helper не подтвердил готовность за 3 секунды")
+            self.update_check_status_var.set("Перезапускаю Companion…")
+            write_launch_log(
+                "Пользователь подтвердил перезапуск Companion; helper дождётся завершения "
+                f"текущего PID={os.getpid()} и запустит {executable}"
+            )
+            self.close()
+        except Exception as exc:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            message = f"Не удалось подготовить перезапуск Companion: {str(exc)[:160]}"
+            self.update_check_status_var.set(message)
+            write_launch_log(message)
+            self.dialogs.showerror("Не удалось перезапустить Companion", message, parent=self.root)
+
     def _manual_update_check(self) -> None:
         """Run an explicit user-requested GitHub check and show its result in Settings."""
         if self.closing or self._manual_update_check_busy:
@@ -3438,12 +3575,12 @@ class CompanionApp:
         )
         self._try_install_pending_exe_update()
 
-    def _try_install_pending_exe_update(self) -> None:
+    def _try_install_pending_exe_update(self, *, force_manual: bool = False) -> None:
         """Replace a frozen EXE only after Companion and original Tappo are idle."""
         if (
             self.closing
             or self._update_install_started
-            or not self.auto_install_updates_var.get()
+            or (not self.auto_install_updates_var.get() and not force_manual)
             or self._pending_update_release is None
             or self._pending_exe_update is None
             or not self._pending_exe_update.is_file()
@@ -3583,12 +3720,12 @@ class CompanionApp:
         )
         self._try_install_pending_update()
 
-    def _try_install_pending_update(self) -> None:
+    def _try_install_pending_update(self, *, force_manual: bool = False) -> None:
         """Install only after both Companion automation and the original Tappo are idle."""
         if (
             self.closing
             or self._update_install_started
-            or not self.auto_install_updates_var.get()
+            or (not self.auto_install_updates_var.get() and not force_manual)
             or self._pending_update_release is None
             or self._pending_update_archive is None
             or not self._pending_update_archive.is_file()
