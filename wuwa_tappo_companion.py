@@ -216,6 +216,20 @@ def app_resource_path(filename: str) -> Path:
     return bundle_root / filename
 
 
+def configure_app_window_icon(root: tk.Tk) -> bool:
+    """Apply the bundled Wuwa Tappo artwork as the Windows window icon."""
+    icon_path = app_resource_path("icon.ico")
+    if not icon_path.is_file():
+        return False
+    try:
+        # The default icon is inherited by the app's other Tk windows as well.
+        root.iconbitmap(default=str(icon_path))
+        return True
+    except (tk.TclError, OSError):
+        # Keep the application launchable if a platform cannot read ICO files.
+        return False
+
+
 
 
 
@@ -5443,6 +5457,7 @@ class CompanionApp:
 
 def main() -> None:
     root = tk.Tk()
+    configure_app_window_icon(root)
     CompanionApp(root)
     root.mainloop()
 
