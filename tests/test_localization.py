@@ -63,16 +63,28 @@ class LocalizationTests(unittest.TestCase):
         variable.retranslate()
         self.assertEqual(variable.get(), "Настройки")
 
-    def test_custom_dialog_adapter_routes_all_message_types_to_companion_modal(self):
-        fake = SimpleNamespace(_show_companion_dialog=Mock(return_value=True))
-        dialogs = app.CompanionDialogs(fake)
-        dialogs.showerror("Title", "Error text")
-        dialogs.showwarning("Title", "Warning text")
-        dialogs.showinfo("Title", "Info text")
-        self.assertTrue(dialogs.askyesno("Title", "Continue?"))
-        self.assertEqual(
-            [call.args[0] for call in fake._show_companion_dialog.call_args_list],
-            ["error", "warning", "info", "question"],
+    def test_dialog_adapter_uses_native_messageboxes_and_preserves_parent(self):
+        native = SimpleNamespace(
+            showerror=Mock(return_value="ok"),
+            showwarning=Mock(return_value="ok"),
+            showinfo=Mock(return_value="ok"),
+            askyesno=Mock(return_value=True),
+            YES="yes",
+            NO="no",
+        )
+        parent = object()
+        dialogs = app.CompanionDialogs(SimpleNamespace())
+        from unittest.mock import patch
+        with patch.object(app, "messagebox", native):
+            self.assertEqual(dialogs.showerror("Title", "Error text", parent=parent), "ok")
+            self.assertEqual(dialogs.showwarning("Title", "Warning text", parent=parent), "ok")
+            self.assertEqual(dialogs.showinfo("Title", "Info text", parent=parent), "ok")
+            self.assertTrue(dialogs.askyesno("Title", "Continue?", parent=parent))
+        native.showerror.assert_called_once_with("Title", "Error text", parent=parent)
+        native.showwarning.assert_called_once_with("Title", "Warning text", parent=parent)
+        native.showinfo.assert_called_once_with("Title", "Info text", parent=parent)
+        native.askyesno.assert_called_once_with(
+            "Title", "Continue?", parent=parent, default="yes"
         )
 
     def test_language_is_persisted_and_language_switch_rebuilds_the_interface(self):
@@ -84,11 +96,14 @@ class LocalizationTests(unittest.TestCase):
         self.assertIn("self._build_ui()", source)
         self.assertIn("self._restore_running_controls()", source)
 
-    def test_companion_dialogs_replace_standard_messagebox_calls(self):
+    def test_dialog_adapter_does_not_create_borderless_modal_windows(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        for method in ("showerror", "showwarning", "showinfo", "askyesno"):
-            self.assertNotIn(f"messagebox.{method}(", source)
+        self.assertIn("messagebox.showerror(", source)
+        self.assertIn("messagebox.showwarning(", source)
+        self.assertIn("messagebox.showinfo(", source)
+        self.assertIn("messagebox.askyesno(", source)
+        self.assertIn("standard buttons", source)
 
 
 if __name__ == "__main__":

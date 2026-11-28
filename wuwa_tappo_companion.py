@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1348,24 +1348,31 @@ class RoundedButton(tk.Canvas):
 
 
 class CompanionDialogs:
-    """Drop-in messagebox-style API backed by Companion's themed modal."""
+    """Reliable system message boxes with native Windows controls.
+
+    Borderless, canvas-rendered modal dialogs could capture input while their
+    custom buttons were not visible on some packaged Windows builds. Use the
+    platform messagebox implementation so every dialog has standard buttons,
+    keyboard handling, and window-manager placement.
+    """
 
     def __init__(self, app):
         self.app = app
 
-    def showerror(self, title, message, parent=None, **_kwargs):
-        return self.app._show_companion_dialog("error", title, message, parent=parent)
+    def showerror(self, title, message, parent=None, **kwargs):
+        return messagebox.showerror(title, str(message), parent=parent, **kwargs)
 
-    def showwarning(self, title, message, parent=None, **_kwargs):
-        return self.app._show_companion_dialog("warning", title, message, parent=parent)
+    def showwarning(self, title, message, parent=None, **kwargs):
+        return messagebox.showwarning(title, str(message), parent=parent, **kwargs)
 
-    def showinfo(self, title, message, parent=None, **_kwargs):
-        return self.app._show_companion_dialog("info", title, message, parent=parent)
+    def showinfo(self, title, message, parent=None, **kwargs):
+        return messagebox.showinfo(title, str(message), parent=parent, **kwargs)
 
-    def askyesno(self, title, message, parent=None, default=None, **_kwargs):
-        return self.app._show_companion_dialog(
-            "question", title, message, parent=parent, default=default
-        )
+    def askyesno(self, title, message, parent=None, default=None, **kwargs):
+        options = dict(kwargs)
+        options["parent"] = parent
+        options["default"] = messagebox.YES if default is None else default
+        return bool(messagebox.askyesno(title, str(message), **options))
 
 
 class CompanionApp:
