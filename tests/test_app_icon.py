@@ -14,8 +14,8 @@ class AppIconTests(unittest.TestCase):
         png = (ROOT / "icon.png").read_bytes()
         ico = (ROOT / "icon.ico").read_bytes()
 
-        self.assertTrue(png.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
-        self.assertTrue(ico.startswith(b"\\x00\\x00\\x01\\x00"))
+        self.assertTrue(png.startswith(bytes.fromhex("89504e470d0a1a0a")))
+        self.assertTrue(ico.startswith(bytes.fromhex("00000100")))
 
     def test_window_icon_uses_the_bundled_ico(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -52,13 +52,17 @@ class AppIconTests(unittest.TestCase):
                 self.assertIn('--add-data "icon.ico;."', source)
 
         self.assertIn('if not exist "icon.ico" goto missing_icon', build_script)
-        self.assertIn("configure_app_window_icon(root)", (ROOT / "wuwa_tappo_companion.py").read_text(encoding="utf-8-sig"))
+        self.assertIn(
+            "configure_app_window_icon(root)",
+            (ROOT / "wuwa_tappo_companion.py").read_text(encoding="utf-8-sig"),
+        )
 
     def test_release_archives_keep_icon_needed_by_runtime(self):
         packager = (ROOT / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("'icon.png', 'icon.ico'", packager)
         self.assertIn("'assets', 'fonts', 'icon.ico'", packager)
-        self.assertIn("icon.ico is required for release packaging", packager)
+        self.assertIn("'tests/test_app_icon.py'", packager)
+        self.assertIn("icon.png and icon.ico are required", packager)
 
 
 if __name__ == "__main__":
