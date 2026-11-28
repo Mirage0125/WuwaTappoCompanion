@@ -300,7 +300,7 @@ def download_update_archive(
         raise RuntimeError("Файл SHA-256 имеет неверный формат или имя архива")
     actual_hash = hashlib.sha256(archive_bytes).hexdigest()
     if actual_hash.lower() != match.group(1).lower():
-        raise RuntimeError("Контрольная сумма Update.zip не совпала; установка отменена")
+        raise RuntimeError("Контрольная сумма SHA-256 Update.zip не совпала; установка отменена")
 
     _validate_update_zip(archive_bytes, release.version)
     target = Path(destination).expanduser().resolve()
