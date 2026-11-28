@@ -140,6 +140,23 @@ def get_dynamic_loopback_port() -> int:
         return int(listener.getsockname()[1])
 
 
+NAVIGATION_ICON_FILES = {
+    "home": ("home.png", "homeA.png"),
+    "auto": ("auto.png", "autoA.png"),
+    "settings": ("set.png", "setA.png"),
+    "logs": ("logs.png", "logsA.png"),
+}
+
+
+def navigation_icon_filename(page: str, active: bool) -> str:
+    """Return the matching inactive or selected sidebar icon filename."""
+    try:
+        inactive_filename, active_filename = NAVIGATION_ICON_FILES[page]
+    except KeyError as exc:
+        raise ValueError(f"Неизвестная страница навигации: {page}") from exc
+    return active_filename if active else inactive_filename
+
+
 def app_resource_path(filename: str) -> Path:
     """Resolve a bundled resource both in source and PyInstaller builds."""
     bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -1473,13 +1490,10 @@ class CompanionApp:
         return "white"
 
     def _nav_icon(self, page: str, active: bool) -> tk.PhotoImage:
-        """Load the current supplied single-state navigation glyph."""
+        """Load the matching inactive or selected navigation glyph."""
         key = ("current", page, "active" if active else "inactive")
         if key not in self.nav_icon_cache:
-            filename = {"home": "home.png", "auto": "auto.png",
-                        "settings": "set.png", "logs": "logs.png"}.get(page)
-            if filename is None:
-                raise ValueError(f"Неизвестная страница навигации: {page}")
+            filename = navigation_icon_filename(page, active)
             self.nav_icon_cache[key] = tk.PhotoImage(
                 file=str(app_resource_path(f"assets/{filename}"))
             )

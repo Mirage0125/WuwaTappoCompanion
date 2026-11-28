@@ -17,6 +17,27 @@ class UiPreferenceTests(unittest.TestCase):
         fake = SimpleNamespace()
         self.assertEqual(app.CompanionApp._theme_asset_key(fake), "white")
 
+    def test_navigation_icons_use_distinct_files_for_selected_tabs(self):
+        from pathlib import Path
+
+        expected = {
+            "home": ("home.png", "homeA.png"),
+            "auto": ("auto.png", "autoA.png"),
+            "settings": ("set.png", "setA.png"),
+            "logs": ("logs.png", "logsA.png"),
+        }
+        assets_dir = Path(app.__file__).resolve().parent / "assets"
+
+        for page, (inactive, active) in expected.items():
+            with self.subTest(page=page):
+                self.assertEqual(app.navigation_icon_filename(page, False), inactive)
+                self.assertEqual(app.navigation_icon_filename(page, True), active)
+                self.assertTrue((assets_dir / inactive).is_file())
+                self.assertTrue((assets_dir / active).is_file())
+
+        with self.assertRaises(ValueError):
+            app.navigation_icon_filename("unknown", True)
+
     def test_theme_controls_and_mutable_theme_state_are_removed(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
