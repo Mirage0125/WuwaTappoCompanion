@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.4"
+VERSION = "1.7.5"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1513,6 +1513,7 @@ class CompanionApp:
         self.require_tappo_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=False)
         self.auto_farm_on_start_var = tk.BooleanVar(value=False)
+        self._restart_tappo_after_update_pending = False
         # Automatic installation must remain off until the user explicitly enables it.
         self.auto_install_updates_var = tk.BooleanVar(value=False)
         self.language_var = tk.StringVar(value="Русский")
@@ -1552,7 +1553,9 @@ class CompanionApp:
                                            name="TappoStateMonitor", daemon=True)
         self.cdp_thread.start()
         self._refresh_tappo_launch_controls()
-        if self.auto_farm_on_start_var.get():
+        if self._restart_tappo_after_update_pending:
+            self.root.after(1800, self._resume_tappo_after_update)
+        elif self.auto_farm_on_start_var.get():
             self.root.after(1800, self._begin_auto_farm_on_start)
 
     # ------------------------------- UI ------------------------------------
@@ -2647,6 +2650,11 @@ class CompanionApp:
                                            values=("Русский", "English"), state="readonly", width=14)
         self.language_combo.pack(fill="x")
         self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
+        # ttk.Combobox changes readonly values on wheel by default; keep the
+        # language stable unless the user explicitly opens the dropdown.
+        self.language_combo.bind("<MouseWheel>", lambda _event: "break")
+        self.language_combo.bind("<Button-4>", lambda _event: "break")
+        self.language_combo.bind("<Button-5>", lambda _event: "break")
 
         tappo = self._setting_row(page, "Путь к WuwaTappo.exe",
                                   "Исполняемый файл оригинального Tappo", right_control_width=205)
@@ -3345,6 +3353,16 @@ class CompanionApp:
             self.update_check_status_var.set("Автоустановка обновлений выключена · Companion не будет закрываться для установки")
             write_launch_log("Автоматическая установка обновлений выключена пользователем")
 
+    def _remember_tappo_for_update_restart(self) -> None:
+        """Persist whether Tappo needs reconnecting after Companion restarts."""
+        was_running = bool(self.tappo_running or is_tappo_running())
+        self._restart_tappo_after_update_pending = was_running
+        if was_running:
+            write_launch_log(
+                "Wuwa Tappo был открыт перед обновлением; после запуска новой версии "
+                "Companion восстановит его через elevated helper"
+            )
+
     def _download_exe_update(self, release: LatestRelease) -> None:
         """Download the full EXE build for frozen installations."""
         if self.closing or self._update_download_busy or self._update_install_started:
@@ -3399,7 +3417,7 @@ class CompanionApp:
         self._pending_update_release = release
         self._pending_exe_update = executable
         self.update_check_status_var.set(
-            f"Полная сборка v{release.version} скачана · ожидание закрытия Tappo"
+            f"Полная сборка v{release.version} скачана · подготовка перезапуска Companion"
         )
         write_launch_log(
             f"EXE v{release.version} скачан и проверен SHA-256: {executable}"
@@ -3418,17 +3436,10 @@ class CompanionApp:
             or not getattr(sys, "frozen", False)
         ):
             return
-        if (
-            self.running
-            or self.tappo_running
-            or self.launch_pending
-            or self.auto_farm_start_pending
-            or self.external_tappo_restart_pending
-            or is_tappo_running()
-        ):
+        if self.running or self.launch_pending or self.external_tappo_restart_pending:
             self.update_check_status_var.set(
                 f"EXE v{self._pending_update_release.version} скачан · "
-                "установка после остановки автофарма и закрытия Tappo"
+                "установка после завершения текущей операции"
             )
             return
         if not IS_WINDOWS:
@@ -3465,6 +3476,7 @@ class CompanionApp:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                 subprocess, "DETACHED_PROCESS", 0
             )
+            self._remember_tappo_for_update_restart()
             self._save_settings()
             installer_process = subprocess.Popen(
                 arguments,
@@ -3492,6 +3504,8 @@ class CompanionApp:
             self._update_installer_process = None
             self._update_installer_ready_path = None
             self._update_installer_started_at = None
+            self._restart_tappo_after_update_pending = False
+            self._save_settings()
             self.update_check_status_var.set(f"Не удалось начать установку EXE: {str(exc)[:110]}")
             write_launch_log(f"Не удалось запустить EXE-установщик v{release.version}: {exc}")
 
@@ -3548,7 +3562,7 @@ class CompanionApp:
         self._pending_update_release = release
         self._pending_update_archive = archive
         self.update_check_status_var.set(
-            f"Обновление v{release.version} скачано · ожидание закрытия Tappo"
+            f"Обновление v{release.version} скачано · подготовка перезапуска Companion"
         )
         write_launch_log(
             f"Update.zip v{release.version} скачан и проверен SHA-256: {archive}"
@@ -3572,17 +3586,10 @@ class CompanionApp:
             )
             write_launch_log("Установка Update.zip отменена: frozen/EXE-сборка не поддерживает замену исходных файлов")
             return
-        if (
-            self.running
-            or self.tappo_running
-            or self.launch_pending
-            or self.auto_farm_start_pending
-            or self.external_tappo_restart_pending
-            or is_tappo_running()
-        ):
+        if self.running or self.launch_pending or self.external_tappo_restart_pending:
             self.update_check_status_var.set(
                 f"Обновление v{self._pending_update_release.version} скачано · "
-                "установка после остановки автофарма и закрытия Tappo"
+                "установка после завершения текущей операции"
             )
             return
         if not IS_WINDOWS:
@@ -3633,6 +3640,7 @@ class CompanionApp:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                 subprocess, "DETACHED_PROCESS", 0
             )
+            self._remember_tappo_for_update_restart()
             self._save_settings()
             installer_process = subprocess.Popen(
                 arguments,
@@ -3667,6 +3675,8 @@ class CompanionApp:
             self._update_installer_started_at = None
             self._pending_update_release = None
             self._pending_update_archive = None
+            self._restart_tappo_after_update_pending = False
+            self._save_settings()
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
             write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
 
@@ -3678,6 +3688,8 @@ class CompanionApp:
         self._update_installer_started_at = None
         self._pending_update_release = None
         self._pending_update_archive = None
+        self._restart_tappo_after_update_pending = False
+        self._save_settings()
         self.update_check_status_var.set(message)
         write_launch_log(message)
         self.dialogs.showerror(
@@ -4138,6 +4150,7 @@ class CompanionApp:
             self.interval_var.set(str(interval))
             self.require_tappo_var.set(bool(data.get("require_tappo", True)))
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
+            self._restart_tappo_after_update_pending = data.get("restart_tappo_after_update") is True
             # v1.7.0 changed the persisted key and accidentally treated missing legacy
             # settings as permission. Migrate safely and require a fresh opt-in
             # for settings written by v1.7.0/v1.7.1.
@@ -4213,6 +4226,7 @@ class CompanionApp:
                 "mode": self.mode_var.get() if self.mode_var.get() in VALID_MODES else MODE_BOTH,
                 "tappo_exe_path": self.tappo_exe_path,
                 "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
+                "restart_tappo_after_update": bool(self._restart_tappo_after_update_pending),
                 "auto_install_updates": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_in": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get()),
@@ -4265,6 +4279,51 @@ class CompanionApp:
         if self.running:
             self._restore_running_controls()
         return "break"
+
+    def _resume_tappo_after_update(self) -> None:
+        """Restore Tappo through its normal elevated launcher after Companion updates."""
+        if self.closing or not self._restart_tappo_after_update_pending:
+            return
+
+        process_ids = get_tappo_process_ids()
+        if is_tappo_running() and not process_ids:
+            self.cdp_status_var.set(
+                "После обновления не удалось определить процесс Tappo · перезапуск не выполнен"
+            )
+            write_launch_log(
+                "Не удалось определить PID Wuwa Tappo для восстановления после обновления"
+            )
+            self.dialogs.showwarning(
+                "Не удалось перезапустить Wuwa Tappo",
+                "Companion обновился, но Windows не вернула PID запущенного Tappo. "
+                "Я оставляю его открытым. Закрой Tappo вручную и нажми "
+                "«Запустить Wuwa Tappo» в Companion.",
+                parent=self.root,
+            )
+            return
+
+        self.auto_farm_start_pending = bool(self.auto_farm_on_start_var.get())
+        if process_ids:
+            self.cdp_status_var.set("Перезапускаю Wuwa Tappo после обновления Companion…")
+            write_launch_log(
+                "Перезапускаю Wuwa Tappo после обновления; PID="
+                + ",".join(str(pid) for pid in process_ids)
+            )
+            self.launch_tappo(close_existing_process_ids=process_ids)
+        else:
+            self.cdp_status_var.set("Запускаю Wuwa Tappo после обновления Companion…")
+            write_launch_log("Tappo был открыт до обновления, но уже закрылся; запускаю заново")
+            self.launch_tappo()
+
+        if self.launch_pending:
+            self._restart_tappo_after_update_pending = False
+            self._save_settings()
+        else:
+            self.auto_farm_start_pending = False
+            write_launch_log(
+                "Не удалось подтвердить запуск Tappo после обновления; "
+                "флаг восстановления сохранён для следующего запуска Companion"
+            )
 
     def _begin_auto_farm_on_start(self) -> None:
         if self.closing or not self.auto_farm_on_start_var.get():
@@ -4376,7 +4435,8 @@ class CompanionApp:
         if process_running:
             if (not self.tappo_started_by_companion and self.launch_cdp_port is None
                     and not self.launch_pending and not self.external_tappo_restart_pending
-                    and not self.external_tappo_prompted):
+                    and not self.external_tappo_prompted
+                    and not getattr(self, "_restart_tappo_after_update_pending", False)):
                 self._prompt_external_tappo_restart()
         elif (self.last_tappo_process_running and self.launch_cdp_port is None
               and not self.launch_pending):
