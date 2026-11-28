@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)][string]$RestartPython,
     [Parameter(Mandatory = $true)][string]$RestartScript,
     [Parameter(Mandatory = $true)][string]$BackupRoot,
-    [Parameter(Mandatory = $true)][string]$LogPath
+    [Parameter(Mandatory = $true)][string]$LogPath,
+    [Parameter(Mandatory = $true)][string]$ReadyPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,11 @@ $restartProcess = $null
 $resultCode = 0
 
 try {
+    Write-UpdateLog "PowerShell installer started; PID=$PID"
+    $readyParent = Split-Path -Parent $ReadyPath
+    if ($readyParent) { New-Item -ItemType Directory -Path $readyParent -Force | Out-Null }
+    [System.IO.File]::WriteAllText($ReadyPath, "ready", [System.Text.Encoding]::UTF8)
+
     $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
     $ArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
     $RestartPython = [System.IO.Path]::GetFullPath($RestartPython)
@@ -73,9 +79,11 @@ try {
     Expand-Archive -LiteralPath $ArchivePath -DestinationPath $stage -Force
     $versionFile = Join-Path $stage 'VERSION.txt'
     $newEntry = Join-Path $stage 'wuwa_tappo_companion.py'
+    $newCdp = Join-Path $stage 'tappo_cdp.py'
     $newUpdater = Join-Path $stage 'scripts\auto_update.ps1'
     if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newEntry -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $newCdp -PathType Leaf) -or
         -not (Test-Path -LiteralPath $newUpdater -PathType Leaf)) {
         throw 'Архив не содержит обязательные файлы Companion.'
     }
