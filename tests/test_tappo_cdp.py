@@ -452,6 +452,7 @@ class TappoCDPTests(unittest.TestCase):
         self.assertIsNone(tappo_cdp.chest_open_confirmation("ready", 100, 1099))
         self.assertIsNone(tappo_cdp.chest_open_confirmation("ready", True, 1100))
         self.assertIsNone(tappo_cdp.chest_open_confirmation([], 100, 1100))
+        self.assertIsNone(tappo_cdp.chest_open_confirmation("hidden", 100, 1100))
 
     def test_cdp_reads_state_from_matching_local_target(self):
         server = _FakeCDPServer(("127.0.0.1", 0), _FakeCDPHandler)
