@@ -2632,49 +2632,83 @@ class CompanionApp:
 
     # -------------------- Tappo state and native controls ------------------
     def _cdp_monitor_worker(self) -> None:
-        """Poll the local WebView2 endpoint for balance and chest state."""
+        """Poll Tappo and report initial connection, retries, loss, and recovery."""
+        consecutive_failures = 0
+        had_connection = False
         while not self.cdp_stop.is_set():
             try:
                 if not self.tappo_running:
-                    # Do not overwrite launch_tappo() progress/errors with the idle banner.
+                    consecutive_failures = 0
+                    had_connection = False
                     if not self.launch_feedback_active:
-                        self._queue_cdp_update(None, None, "Ожидание Wuwa Tappo · запусти его кнопкой выше")
-                elif self.launch_cdp_port is None:
-                    if not self.launch_feedback_active:
-                        self._queue_cdp_update(
-                            None, None,
-                            "Tappo запущен обычным способом · закрой его и запусти кнопкой в Companion",
+                        status = tappo_cdp.format_connection_status(
+                            process_running=False, managed=False, connected=False
                         )
+                        self._queue_cdp_update(None, None, status)
+                elif self.launch_cdp_port is None:
+                    consecutive_failures = 0
+                    had_connection = False
+                    if not self.launch_feedback_active:
+                        status = tappo_cdp.format_connection_status(
+                            process_running=True, managed=False, connected=False
+                        )
+                        self._queue_cdp_update(None, None, status)
                 else:
                     port, state, error = tappo_cdp.find_tappo_state(self.launch_cdp_port, timeout=8.0)
                     if state is not None:
-                        self._queue_cdp_update(port, state, None)
+                        recovered = had_connection and consecutive_failures > 0
+                        consecutive_failures = 0
+                        had_connection = True
+                        self._queue_cdp_update(
+                            port, state, None,
+                            "Связь восстановлена" if recovered else None,
+                        )
                     else:
-                        self._queue_cdp_update(None, None, error or "Нет соединения")
+                        consecutive_failures += 1
+                        status = tappo_cdp.format_connection_status(
+                            process_running=True,
+                            managed=True,
+                            connected=False,
+                            attempts=consecutive_failures,
+                            error=error or "CDP не ответил",
+                            recovered=had_connection,
+                        )
+                        self._queue_cdp_update(None, None, status)
             except Exception as exc:
-                self._queue_cdp_update(None, None, "Ошибка мониторинга: " + str(exc)[:120])
+                consecutive_failures += 1
+                status = tappo_cdp.format_connection_status(
+                    process_running=bool(self.tappo_running),
+                    managed=self.launch_cdp_port is not None,
+                    connected=False,
+                    attempts=consecutive_failures,
+                    error="Ошибка мониторинга: " + str(exc)[:120],
+                    recovered=had_connection,
+                )
+                self._queue_cdp_update(None, None, status)
             self.cdp_stop.wait(CDP_POLL_MS / 1000.0)
 
-    def _queue_cdp_update(self, port, state, error) -> None:
+    def _queue_cdp_update(self, port, state, error, notice=None) -> None:
         try:
-            self.root.after(0, self._apply_cdp_update, port, state, error)
+            self.root.after(0, self._apply_cdp_update, port, state, error, notice)
         except tk.TclError:
             pass
 
-    def _apply_cdp_update(self, port, state, error) -> None:
+    def _apply_cdp_update(self, port, state, error, notice=None) -> None:
         if self.closing:
             return
         if state is None:
             # A stale idle update may already be queued when the user presses Launch.
             if (self.launch_feedback_active and isinstance(error, str) and
-                    (error.startswith("Ожидание Wuwa Tappo") or
-                     error.startswith("Tappo запущен обычным способом"))):
+                    (error.startswith("Tappo не запущен") or
+                     error.startswith("Tappo запущен вне Companion"))):
                 return
             self.cdp_state = None
             self.cdp_port = None
             self.cdp_logged_in = False
             if self.tappo_running and self.launch_cdp_port is None:
                 self.profile_var.set("Запустите Tappo через Companion")
+            elif self.tappo_running:
+                self.profile_var.set("Ожидаю подключения к Tappo")
             else:
                 self.profile_var.set("Войдите в WuwaTappo")
             self.balance_var.set("—")
@@ -2700,7 +2734,8 @@ class CompanionApp:
             self.chest_timers.update(state)
         if not state.get("logged_in"):
             self.profile_var.set("Войдите в WuwaTappo")
-            self.cdp_status_var.set(f"CDP подключён · порт {port} · требуется вход в Tappo")
+            prefix = f"{notice} · " if notice else ""
+            self.cdp_status_var.set(prefix + f"CDP подключён · порт {port} · требуется вход в Tappo")
             self.balance_var.set("Не выполнен вход")
         else:
             nickname = state.get("nickname")
@@ -2708,7 +2743,8 @@ class CompanionApp:
                 self.profile_var.set(" ".join(nickname.split())[:64])
             else:
                 self.profile_var.set("Никнейм не найден")
-            self.cdp_status_var.set(f"Подключено к оригинальному Tappo · локальный порт {port}")
+            prefix = f"{notice} · " if notice else ""
+            self.cdp_status_var.set(prefix + f"Подключено к оригинальному Tappo · локальный порт {port}")
             balance = state.get("balance")
             self.balance_var.set(self._format_number(balance) if isinstance(balance, int) else "Не определён")
         current = state.get("current_clicks")
