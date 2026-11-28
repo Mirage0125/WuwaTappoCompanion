@@ -36,6 +36,8 @@ def make_update_zip(version="1.6.7", extra=None):
         "localization.py": "# localization module",
         "update_checker.py": "# checker",
         "scripts/auto_update.ps1": "Write-Output 'update'",
+        "scripts/auto_update_exe.ps1": "Write-Output 'exe update'",
+        **{f"assets/ui_bundle_parts/{index:02d}.b64": "asset bundle part" for index in range(1, 11)},
     }
     if extra:
         data.update(extra)
