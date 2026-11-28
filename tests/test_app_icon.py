@@ -60,7 +60,7 @@ class AppIconTests(unittest.TestCase):
     def test_release_archives_keep_icon_needed_by_runtime(self):
         packager = (ROOT / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("'icon.png', 'icon.ico'", packager)
-        self.assertIn("'assets', 'fonts', 'icon.ico'", packager)
+        self.assertIn("'assets', 'fonts', 'icon.png', 'icon.ico'", packager)
         self.assertIn("'tests/test_app_icon.py'", packager)
         self.assertIn("icon.png and icon.ico are required", packager)
 
