@@ -281,6 +281,7 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             "update_checker.py",
             "scripts/auto_update.ps1",
             "scripts/auto_update_exe.ps1",
+            "scripts/restart_companion.ps1",
             "assets/ui_bundle_parts/01.b64",
             "assets/ui_bundle_parts/02.b64",
             "assets/ui_bundle_parts/03.b64",

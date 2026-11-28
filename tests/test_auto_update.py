@@ -37,6 +37,7 @@ def make_update_zip(version="1.6.7", extra=None):
         "update_checker.py": "# checker",
         "scripts/auto_update.ps1": "Write-Output 'update'",
         "scripts/auto_update_exe.ps1": "Write-Output 'exe update'",
+        "scripts/restart_companion.ps1": "Write-Output 'restart companion'",
         **{f"assets/ui_bundle_parts/{index:02d}.b64": "asset bundle part" for index in range(1, 11)},
     }
     if extra:
@@ -131,6 +132,17 @@ class AutomaticUpdateTests(unittest.TestCase):
                     release_for(version), Path(folder) / name,
                     opener=self.make_opener(archive, "0" * 64 + "  " + name),
                 )
+
+    def test_update_zip_validator_requires_manual_restart_helper(self):
+        archive = make_update_zip()
+        rebuilt = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(archive), "r") as original:
+            with zipfile.ZipFile(rebuilt, "w", zipfile.ZIP_DEFLATED) as target:
+                for name in original.namelist():
+                    if name != "scripts/restart_companion.ps1":
+                        target.writestr(name, original.read(name))
+        with self.assertRaisesRegex(RuntimeError, "restart_companion.ps1"):
+            updater._validate_update_zip(rebuilt.getvalue(), "1.6.7")
 
     def test_update_zip_validator_requires_localization_module(self):
         archive = make_update_zip()
