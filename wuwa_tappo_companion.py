@@ -3023,7 +3023,17 @@ class CompanionApp:
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
+            if self._update_installer_process is not None:
+                try:
+                    self._update_installer_process.terminate()
+                except Exception:
+                    pass
             self._update_install_started = False
+            self._update_installer_process = None
+            self._update_installer_ready_path = None
+            self._update_installer_started_at = None
+            self._pending_update_release = None
+            self._pending_update_archive = None
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
             write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
 
@@ -3043,12 +3053,14 @@ class CompanionApp:
             self._update_installer_process = None
             self._update_installer_ready_path = None
             self._update_installer_started_at = None
+            self._pending_update_release = None
+            self._pending_update_archive = None
             message = f"Установщик обновления завершился до подтверждения запуска (код {exit_code}). Companion оставлен открытым."
             self.update_check_status_var.set(message)
             write_launch_log(message)
             messagebox.showerror(
                 "Не удалось запустить установщик обновления",
-                message + "\\n\\nЖурнал: " + str(launch_log_path()),
+                message + "\n\nЖурнал: " + str(launch_log_path()),
                 parent=self.root,
             )
             return
@@ -3071,12 +3083,14 @@ class CompanionApp:
             self._update_installer_process = None
             self._update_installer_ready_path = None
             self._update_installer_started_at = None
+            self._pending_update_release = None
+            self._pending_update_archive = None
             message = "PowerShell-установщик не подтвердил запуск за 15 секунд. Companion не закрыт, файлы не должны изменяться."
             self.update_check_status_var.set(message)
             write_launch_log(message)
             messagebox.showerror(
                 "Установщик не запустился",
-                message + "\\n\\nЖурнал: " + str(launch_log_path()),
+                message + "\n\nЖурнал: " + str(launch_log_path()),
                 parent=self.root,
             )
             return
