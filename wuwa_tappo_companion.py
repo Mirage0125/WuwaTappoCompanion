@@ -35,7 +35,7 @@ import tappo_cdp
 from update_checker import (LatestRelease, check_for_update, download_update_archive, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.7"
+VERSION = "1.6.7.1"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0

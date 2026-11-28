@@ -51,6 +51,8 @@ class UpdateCheckerTests(unittest.TestCase):
         self.assertTrue(updater.is_newer_version("v1.7.0", "1.6.99"))
         self.assertFalse(updater.is_newer_version("1.6.2", "1.6.2"))
         self.assertFalse(updater.is_newer_version("1.6", "1.6.0"))
+        self.assertTrue(updater.is_newer_version("1.6.7.1", "1.6.7"))
+        self.assertFalse(updater.is_newer_version("1.6.7", "1.6.7.1"))
 
     def test_rejects_non_numeric_or_injected_version_tags(self):
         for value in ("", "latest", "1.6.2-beta", "../main", "1.6.2/extra"):
