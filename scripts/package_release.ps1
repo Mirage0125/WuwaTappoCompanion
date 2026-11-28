@@ -36,7 +36,7 @@ $patchStage = Join-Path $dist "WuwaTappo_Companion_v$Version`_Update"
 New-Item -ItemType Directory -Path $patchStage -Force | Out-Null
 $patchItems = @(
     'assets', 'fonts',
-    'wuwa_tappo_companion.py', 'update_checker.py', 'VERSION.txt',
+    'wuwa_tappo_companion.py', 'tappo_cdp.py', 'update_checker.py', 'VERSION.txt',
     'README_RU.txt', 'README.md', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
     'tests/test_ui_preferences.py', 'tests/test_elevation_helpers.py',
