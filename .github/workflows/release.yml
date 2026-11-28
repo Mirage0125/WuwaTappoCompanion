@@ -16,7 +16,13 @@ jobs:
           python-version: '3.13'
       - name: Restore and apply staged release
         shell: pwsh
-        run: ./scripts/prepare_release.ps1 -Version (Get-Content VERSION.txt -Raw).Trim()
+        run: |
+          $v = (Get-Content VERSION.txt -Raw).Trim()
+          if ((Test-Path ".github/patches/v$v.parts") -and (Test-Path "assets/logo-chunks/v$v")) {
+            ./scripts/prepare_release.ps1 -Version $v
+          } else {
+            Write-Host "No staged patch chunks for v$v; using the complete source commit."
+          }
       - name: Validate version
         shell: pwsh
         run: |

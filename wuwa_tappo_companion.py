@@ -18,6 +18,8 @@ import socket
 import uuid
 import subprocess
 import sys
+import tempfile
+import zipfile
 import webbrowser
 import threading
 import time
@@ -30,12 +32,13 @@ from ctypes import wintypes
 from typing import Iterable, Optional
 
 import tappo_cdp
-from update_checker import (LatestRelease, check_for_update, fetch_latest_release, is_newer_version)
+from update_checker import (LatestRelease, check_for_update, download_update_archive, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
+UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 
 # Cumulative-click file format documented by LilaS-tw/wuwa-tappo-auto.
 # This application independently implements a read-only reader for that format.
@@ -1360,6 +1363,7 @@ class CompanionApp:
         self.require_tappo_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=False)
         self.auto_farm_on_start_var = tk.BooleanVar(value=False)
+        self.auto_install_updates_var = tk.BooleanVar(value=True)
         self.language_var = tk.StringVar(value="Русский")
         self.ui_scale = 1.0
         self._auto_scale_after_id = None
@@ -1372,6 +1376,11 @@ class CompanionApp:
         self.update_check_status_var = tk.StringVar(value="Автопроверка при запуске")
         self._manual_update_check_busy = False
         self.manual_update_button = None
+        self.auto_install_updates_switch = None
+        self._pending_update_release: Optional[LatestRelease] = None
+        self._pending_update_archive: Optional[Path] = None
+        self._update_download_busy = False
+        self._update_install_started = False
 
         self._load_settings()
         self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
@@ -2218,7 +2227,7 @@ class CompanionApp:
 
         update_row = self._setting_row(
             page, "Обновления Companion",
-            "Проверяет последний стабильный релиз на GitHub. Ничего не скачивается без твоего согласия.",
+            "Проверяет стабильные релизы GitHub и показывает состояние загрузки.",
             right_control_width=180,
         )
         update_controls = tk.Frame(update_row.control_box, bg=p["panel_alt"])
@@ -2236,6 +2245,17 @@ class CompanionApp:
         self.update_check_status_label.pack(fill="x", pady=(4, 0))
         update_controls.bind("<Configure>", lambda e: self.update_check_status_label.configure(
             wraplength=max(100, e.width - int(6 * self.ui_scale))), add="+")
+
+        auto_update_row = self._setting_row(
+            page, "Автоматически устанавливать обновления",
+            "Скачивает новый релиз и устанавливает его после остановки автофарма и закрытия Wuwa Tappo.",
+            right_control_width=136,
+        )
+        self.auto_install_updates_switch = self._make_switch(
+            auto_update_row.control_box, self.auto_install_updates_var,
+            self._on_auto_update_setting_change,
+        )
+        self.auto_install_updates_switch.pack(anchor="e", pady=2)
 
         safety = self._panel(page, padx=13, pady=11)
         safety.pack(fill="x", pady=(10, 0))
@@ -2760,7 +2780,7 @@ class CompanionApp:
             return
         if newer:
             self.update_check_status_var.set(f"Доступна версия {latest.version}")
-            self._show_update_offer(latest)
+            self._handle_new_release(latest)
         else:
             self.update_check_status_var.set(f"Обновлений нет · последняя {latest.version}")
             write_launch_log(f"Ручная проверка GitHub: установлена последняя версия {VERSION}")
@@ -2794,13 +2814,191 @@ class CompanionApp:
             write_launch_log(f"Автопроверка GitHub: установлена последняя версия {VERSION}")
             return
         try:
-            self.root.after(0, self._show_update_offer, release)
+            self.root.after(0, self._handle_new_release, release)
         except (tk.TclError, RuntimeError):
             # The user may close the window while the request is in flight.
             return
 
+    def _handle_new_release(self, release: LatestRelease) -> None:
+        """Queue a verified automatic download, or retain the manual release offer."""
+        if self.closing:
+            return
+        self._pending_update_release = release
+        write_launch_log(
+            f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
+        )
+        if self.auto_install_updates_var.get():
+            self._download_update_release(release)
+        else:
+            self._show_update_offer(release)
+
+    def _on_auto_update_setting_change(self) -> None:
+        self._save_settings()
+        if self.auto_install_updates_var.get():
+            if self._pending_update_archive is not None:
+                self._try_install_pending_update()
+            elif self._pending_update_release is not None:
+                self._download_update_release(self._pending_update_release)
+            else:
+                self.update_check_status_var.set("Автоустановка включена · проверка при запуске")
+        else:
+            self.update_check_status_var.set("Автоустановка обновлений выключена")
+            write_launch_log("Автоматическая установка обновлений выключена пользователем")
+
+    def _download_update_release(self, release: LatestRelease) -> None:
+        if self.closing or self._update_download_busy or self._update_install_started:
+            return
+        if not IS_WINDOWS:
+            self.update_check_status_var.set("Автоустановка доступна только в Windows 10/11")
+            return
+        if self._pending_update_archive is not None and self._pending_update_archive.is_file():
+            if self.auto_install_updates_var.get():
+                self._try_install_pending_update()
+            return
+        self._update_download_busy = True
+        self.update_check_status_var.set(f"Скачиваю обновление v{release.version} с GitHub…")
+        destination = settings_path().parent / "updates" / (
+            f"WuwaTappo_Companion_v{release.version}_Update.zip"
+        )
+        threading.Thread(
+            target=self._download_update_worker,
+            args=(release, destination),
+            name="GitHubUpdateDownload",
+            daemon=True,
+        ).start()
+
+    def _download_update_worker(self, release: LatestRelease, destination: Path) -> None:
+        try:
+            archive = download_update_archive(
+                release, destination, timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            message = str(exc)
+            try:
+                self.root.after(0, self._finish_update_download_error, release, message)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+        try:
+            self.root.after(0, self._finish_update_download, release, archive)
+        except (tk.TclError, RuntimeError):
+            return
+
+    def _finish_update_download_error(self, release: LatestRelease, message: str) -> None:
+        if self.closing:
+            return
+        self._update_download_busy = False
+        self.update_check_status_var.set(f"Не удалось скачать v{release.version}: {message[:110]}")
+        write_launch_log(f"Автозагрузка обновления v{release.version} не удалась: {message}")
+
+    def _finish_update_download(self, release: LatestRelease, archive: Path) -> None:
+        if self.closing:
+            return
+        self._update_download_busy = False
+        self._pending_update_release = release
+        self._pending_update_archive = archive
+        self.update_check_status_var.set(
+            f"Обновление v{release.version} скачано · ожидание закрытия Tappo"
+        )
+        write_launch_log(
+            f"Update.zip v{release.version} скачан и проверен SHA-256: {archive}"
+        )
+        self._try_install_pending_update()
+
+    def _try_install_pending_update(self) -> None:
+        """Install only after both Companion automation and the original Tappo are idle."""
+        if (
+            self.closing
+            or self._update_install_started
+            or not self.auto_install_updates_var.get()
+            or self._pending_update_release is None
+            or self._pending_update_archive is None
+            or not self._pending_update_archive.is_file()
+        ):
+            return
+        if (
+            self.running
+            or self.tappo_running
+            or self.launch_pending
+            or self.auto_farm_start_pending
+            or self.external_tappo_restart_pending
+            or is_tappo_running()
+        ):
+            self.update_check_status_var.set(
+                f"Обновление v{self._pending_update_release.version} скачано · "
+                "установка после остановки автофарма и закрытия Tappo"
+            )
+            return
+        if not IS_WINDOWS:
+            self.update_check_status_var.set("Автоустановка доступна только в Windows 10/11")
+            return
+
+        release = self._pending_update_release
+        archive = self._pending_update_archive
+        install_root = Path(__file__).resolve().parent
+        try:
+            with zipfile.ZipFile(archive, "r") as package:
+                helper_bytes = package.read("scripts/auto_update.ps1")
+            bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_Updater_"))
+            helper_path = bootstrap_dir / "auto_update.ps1"
+            helper_path.write_bytes(helper_bytes)
+            backup_root = settings_path().parent / "update-backups"
+            log_path = log_root_path() / "update_installer.log"
+            arguments = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(helper_path),
+                "-InstallRoot",
+                str(install_root),
+                "-ArchivePath",
+                str(archive),
+                "-ParentProcessId",
+                str(os.getpid()),
+                "-ExpectedVersion",
+                release.version,
+                "-RestartPython",
+                sys.executable,
+                "-RestartScript",
+                str(Path(__file__).resolve()),
+                "-BackupRoot",
+                str(backup_root),
+                "-LogPath",
+                str(log_path),
+            ]
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+            self._save_settings()
+            subprocess.Popen(
+                arguments,
+                cwd=str(install_root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creation_flags,
+            )
+            self._update_install_started = True
+            self.update_check_status_var.set(
+                f"Устанавливаю v{release.version} · Companion перезапустится автоматически"
+            )
+            write_launch_log(
+                f"Запущен отдельный PowerShell-установщик v{release.version}; "
+                "Tappo и автофарм остановлены"
+            )
+            self.root.after(500, self.close)
+        except Exception as exc:
+            self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
+            write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
+
     def _show_update_offer(self, release: LatestRelease) -> None:
-        """Offer the release page without downloading or installing anything."""
+        """Offer the GitHub release page when automatic installation is disabled."""
         if self.closing:
             return
         write_launch_log(
@@ -3198,6 +3396,7 @@ class CompanionApp:
             self.interval_var.set(str(interval))
             self.require_tappo_var.set(bool(data.get("require_tappo", True)))
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
+            self.auto_install_updates_var.set(bool(data.get("auto_install_updates", True)))
             self.language_var.set("Русский")
             saved_key = str(data.get("hotkey_key", "End"))
             try:
@@ -3265,6 +3464,7 @@ class CompanionApp:
                 "mode": self.mode_var.get() if self.mode_var.get() in VALID_MODES else MODE_BOTH,
                 "tappo_exe_path": self.tappo_exe_path,
                 "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
+                "auto_install_updates": bool(self.auto_install_updates_var.get()),
                 "language": "ru",
                 # Keep the legacy config key fixed to light for older builds/tools.
                 "theme": "Основная белая тема",
@@ -3543,6 +3743,7 @@ class CompanionApp:
             self.stop(show_message=False)
             self.status_var.set("Остановлено: Wuwa Tappo закрыт")
 
+        self._try_install_pending_update()
         self.root.after(POLL_MS, self._monitor_tick)
 
     # --------------------------- target picker -----------------------------

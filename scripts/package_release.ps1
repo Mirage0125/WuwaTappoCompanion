@@ -15,7 +15,7 @@ if (Test-Path $dist) {
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $sourceItems = @(
-    'assets', 'fonts', 'tests',
+    'assets', 'fonts', 'tests', 'scripts',
     'wuwa_tappo_companion.py', 'tappo_cdp.py', 'update_checker.py',
     'VERSION.txt', 'README_RU.txt', 'CHANGELOG_RU.txt',
     'THIRD_PARTY_NOTICES.txt', 'PATCH_INSTRUCTIONS_RU.txt',
@@ -40,7 +40,8 @@ $patchItems = @(
     'README_RU.txt', 'README.md', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
     'tests/test_ui_preferences.py', 'tests/test_elevation_helpers.py',
-    'tests/test_font_bundle.py',
+    'tests/test_font_bundle.py', 'tests/test_auto_update.py',
+    'scripts/auto_update.ps1',
     'Build_EXE.bat', 'scripts/package_release.ps1'
 )
 foreach ($item in $patchItems) {

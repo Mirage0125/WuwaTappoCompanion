@@ -317,3 +317,20 @@ class UiPreferenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_automatic_update_setting_is_present_and_saved(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=True)', source)
+        self.assertIn('"auto_install_updates": bool(self.auto_install_updates_var.get())', source)
+        self.assertIn('data.get("auto_install_updates", True)', source)
+        self.assertIn('page, "Автоматически устанавливать обновления"', source)
+        self.assertIn('self._try_install_pending_update()', source)
+
+    def test_release_package_includes_the_automatic_update_installer(self):
+        from pathlib import Path
+        root = Path(app.__file__).resolve().parent
+        package_script = (root / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("'scripts/auto_update.ps1'", package_script)
+        self.assertIn("'tests/test_auto_update.py'", package_script)
+        self.assertTrue((root / "scripts" / "auto_update.ps1").is_file())

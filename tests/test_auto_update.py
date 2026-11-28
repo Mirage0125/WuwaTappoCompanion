@@ -1,0 +1,162 @@
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import update_checker as updater
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, limit):
+        return self.data[:limit]
+
+
+def make_update_zip(version="1.6.7", extra=None):
+    data = {
+        "VERSION.txt": version + "\n",
+        "wuwa_tappo_companion.py": "print('companion')",
+        "update_checker.py": "# checker",
+        "scripts/auto_update.ps1": "Write-Output 'update'",
+    }
+    if extra:
+        data.update(extra)
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, value in data.items():
+            archive.writestr(name, value)
+    return stream.getvalue()
+
+
+def release_for(version, repository="Mirage0125/WuwaTappoCompanion"):
+    tag = "v" + version
+    archive_name = f"WuwaTappo_Companion_v{version}_Update.zip"
+    checksum_name = archive_name + ".sha256"
+    return updater.LatestRelease(
+        tag_name=tag,
+        version=version,
+        name="Wuwa Tappo Companion " + version,
+        url=f"https://github.com/{repository}/releases/tag/{tag}",
+        repository=repository,
+        update_asset_name=archive_name,
+        update_url=f"https://github.com/{repository}/releases/download/{tag}/{archive_name}",
+        checksum_asset_name=checksum_name,
+        checksum_url=f"https://github.com/{repository}/releases/download/{tag}/{checksum_name}",
+    )
+
+
+class AutomaticUpdateTests(unittest.TestCase):
+    def make_opener(self, archive, checksum):
+        def opener(request, timeout):
+            if request.full_url.endswith(".sha256"):
+                return FakeResponse(checksum)
+            if request.full_url.endswith("_Update.zip"):
+                return FakeResponse(archive)
+            self.fail("Unexpected URL: " + request.full_url)
+        return opener
+
+    def test_release_metadata_finds_exact_update_and_checksum_assets(self):
+        version = "1.6.7"
+        tag = "v" + version
+        archive_name = f"WuwaTappo_Companion_v{version}_Update.zip"
+        checksum_name = archive_name + ".sha256"
+        payload = {
+            "tag_name": tag,
+            "name": "Wuwa Tappo Companion " + version,
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": archive_name,
+                    "browser_download_url":
+                        f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{archive_name}",
+                },
+                {
+                    "name": checksum_name,
+                    "browser_download_url":
+                        f"https://github.com/Mirage0125/WuwaTappoCompanion/releases/download/{tag}/{checksum_name}",
+                },
+            ],
+        }
+        response = FakeResponse(payload)
+        latest = updater.fetch_latest_release(
+            "Mirage0125/WuwaTappoCompanion",
+            opener=lambda *_args, **_kwargs: response,
+        )
+        self.assertEqual(latest.version, version)
+        self.assertTrue(latest.update_url.endswith(archive_name))
+        self.assertTrue(latest.checksum_url.endswith(checksum_name))
+
+    def test_download_verifies_checksum_version_and_required_files(self):
+        version = "1.6.7"
+        archive = make_update_zip(version)
+        name = f"WuwaTappo_Companion_v{version}_Update.zip"
+        checksum = f"{hashlib.sha256(archive).hexdigest()}  {name}\n"
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / name
+            result = updater.download_update_archive(
+                release_for(version), target,
+                opener=self.make_opener(archive, checksum),
+            )
+            self.assertEqual(result, target.resolve())
+            self.assertEqual(result.read_bytes(), archive)
+
+    def test_download_rejects_mismatched_checksum(self):
+        version = "1.6.7"
+        archive = make_update_zip(version)
+        name = f"WuwaTappo_Companion_v{version}_Update.zip"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                updater.download_update_archive(
+                    release_for(version), Path(folder) / name,
+                    opener=self.make_opener(archive, "0" * 64 + "  " + name),
+                )
+
+    def test_download_rejects_archive_for_another_release_version(self):
+        archive = make_update_zip("1.6.6")
+        name = "WuwaTappo_Companion_v1.6.7_Update.zip"
+        checksum = f"{hashlib.sha256(archive).hexdigest()}  {name}"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "не совпадает"):
+                updater.download_update_archive(
+                    release_for("1.6.7"), Path(folder) / name,
+                    opener=self.make_opener(archive, checksum),
+                )
+
+    def test_download_rejects_zip_path_traversal(self):
+        archive = make_update_zip(extra={"../outside.txt": "bad"})
+        name = "WuwaTappo_Companion_v1.6.7_Update.zip"
+        checksum = f"{hashlib.sha256(archive).hexdigest()}  {name}"
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "небезопасный путь"):
+                updater.download_update_archive(
+                    release_for("1.6.7"), Path(folder) / name,
+                    opener=self.make_opener(archive, checksum),
+                )
+
+    def test_download_rejects_non_github_asset_urls(self):
+        release = release_for("1.6.7")
+        release = updater.LatestRelease(
+            **{**release.__dict__, "update_url": "https://example.invalid/update.zip"}
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "Адреса файлов"):
+                updater.download_update_archive(
+                    release, Path(folder) / "update.zip",
+                    opener=lambda *_args, **_kwargs: self.fail("network must not be called"),
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
