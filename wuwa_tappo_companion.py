@@ -1399,31 +1399,24 @@ class RoundedButton(tk.Canvas):
 
 
 class CompanionDialogs:
-    """Reliable system message boxes with native Windows controls.
-
-    Borderless, canvas-rendered modal dialogs could capture input while their
-    custom buttons were not visible on some packaged Windows builds. Use the
-    platform messagebox implementation so every dialog has standard buttons,
-    keyboard handling, and window-manager placement.
-    """
+    """Drop-in messagebox-style API backed by Companion's themed modal."""
 
     def __init__(self, app):
         self.app = app
 
-    def showerror(self, title, message, parent=None, **kwargs):
-        return messagebox.showerror(title, str(message), parent=parent, **kwargs)
+    def showerror(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("error", title, message, parent=parent)
 
-    def showwarning(self, title, message, parent=None, **kwargs):
-        return messagebox.showwarning(title, str(message), parent=parent, **kwargs)
+    def showwarning(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("warning", title, message, parent=parent)
 
-    def showinfo(self, title, message, parent=None, **kwargs):
-        return messagebox.showinfo(title, str(message), parent=parent, **kwargs)
+    def showinfo(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("info", title, message, parent=parent)
 
-    def askyesno(self, title, message, parent=None, default=None, **kwargs):
-        options = dict(kwargs)
-        options["parent"] = parent
-        options["default"] = messagebox.YES if default is None else default
-        return bool(messagebox.askyesno(title, str(message), **options))
+    def askyesno(self, title, message, parent=None, default=None, **_kwargs):
+        return self.app._show_companion_dialog(
+            "question", title, message, parent=parent, default=default
+        )
 
 
 class CompanionApp:
