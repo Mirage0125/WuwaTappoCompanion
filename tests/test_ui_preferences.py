@@ -361,6 +361,15 @@ class UiPreferenceTests(unittest.TestCase):
         for index in range(1, 11):
             self.assertTrue((root / "assets" / "ui_bundle_parts" / f"{index:02d}.b64").is_file())
 
+    def test_release_exe_build_keeps_relative_data_paths_at_repository_root(self):
+        from pathlib import Path
+        root = Path(app.__file__).resolve().parent
+        workflow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("--workpath build/exe", workflow)
+        self.assertNotIn("--specpath build", workflow)
+        self.assertIn('--add-data "Launch_Tappo_Elevated.ps1;."', workflow)
+        self.assertIn('--add-data "assets;assets"', workflow)
+
 if __name__ == "__main__":
     unittest.main()
 
