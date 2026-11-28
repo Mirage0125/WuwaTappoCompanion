@@ -32,6 +32,7 @@ def make_update_zip(version="1.6.7", extra=None):
     data = {
         "VERSION.txt": version + "\n",
         "wuwa_tappo_companion.py": "print('companion')",
+        "tappo_cdp.py": "# CDP module",
         "update_checker.py": "# checker",
         "scripts/auto_update.ps1": "Write-Output 'update'",
     }
