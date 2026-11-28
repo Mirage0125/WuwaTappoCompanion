@@ -342,13 +342,31 @@ class UiPreferenceTests(unittest.TestCase):
         )
 
 
-    def test_automatic_updates_default_to_enabled_and_persist_explicit_opt_out(self):
+    def test_automatic_updates_require_explicit_opt_in_and_migrate_safely(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=True)', source)
-        self.assertIn('data.get("auto_install_updates_opt_out") is not True', source)
-        self.assertIn('"auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get())', source)
+        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=False)', source)
+        self.assertIn('auto_install_updates_enabled_from_settings(data)', source)
+        self.assertIn('"auto_install_updates_safe_default_migrated": True', source)
         self.assertIn('self._try_install_pending_exe_update()', source)
+
+        enabled = app.auto_install_updates_enabled_from_settings
+        self.assertFalse(enabled({}))
+        self.assertFalse(enabled({"auto_install_updates_opt_in": False}))
+        self.assertTrue(enabled({"auto_install_updates_opt_in": True}))  # deliberate v1.6.9 opt-in
+        self.assertFalse(enabled({
+            "auto_install_updates_opt_in": True,
+            "auto_install_updates_opt_out": False,
+        }))  # ambiguous v1.7.0/v1.7.1 state: require opt-in again
+        self.assertFalse(enabled({"auto_install_updates_opt_out": True}))
+        self.assertTrue(enabled({
+            "auto_install_updates_safe_default_migrated": True,
+            "auto_install_updates_opt_in": True,
+        }))  # explicit choice saved after migration
+        self.assertFalse(enabled({
+            "auto_install_updates_safe_default_migrated": True,
+            "auto_install_updates_opt_in": False,
+        }))
 
     def test_release_contains_full_exe_updater_and_image_bundle(self):
         from pathlib import Path
