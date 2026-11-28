@@ -1,0 +1,7 @@
+Reference for the read-only cumulative-click file format:
+LilaS-tw/wuwa-tappo-auto — MIT License
+https://github.com/LilaS-tw/wuwa-tappo-auto
+
+The Companion's reader is an independent implementation based on the public
+file-format details (XOR-encoded JSON with count/environment fields). No source
+files from that project are redistributed in this archive.

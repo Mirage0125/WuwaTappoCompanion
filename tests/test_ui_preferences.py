@@ -1,0 +1,270 @@
+﻿import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import wuwa_tappo_companion as app
+
+
+class UiPreferenceTests(unittest.TestCase):
+    def test_only_the_light_palette_is_available(self):
+        self.assertEqual(set(app.CompanionApp.THEMES), {"Основная белая тема"})
+        palette = app.CompanionApp.THEMES["Основная белая тема"]
+        self.assertEqual(palette["body"], "#FEF1DC")
+        self.assertEqual(palette["text"], "#8E5E43")
+        self.assertEqual(palette["accent"], "#FED291")
+
+    def test_theme_assets_are_always_light(self):
+        fake = SimpleNamespace()
+        self.assertEqual(app.CompanionApp._theme_asset_key(fake), "white")
+
+    def test_theme_controls_and_mutable_theme_state_are_removed(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertNotIn("theme_var", source)
+        self.assertNotIn("theme_combo", source)
+        self.assertNotIn("_on_theme_change", source)
+        self.assertNotIn('self._setting_row(page, "Тема"', source)
+
+    def test_legacy_theme_setting_is_saved_as_light(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('"theme": "Основная белая тема"', source)
+
+    def test_hotkey_maps_common_keys(self):
+        self.assertEqual(app.hotkey_keysym_to_vk("End"), 0x23)
+        self.assertEqual(app.hotkey_keysym_to_vk("F8"), 0x77)
+        self.assertEqual(app.hotkey_keysym_to_vk("KP_5"), 0x65)
+        self.assertEqual(app.hotkey_keysym_to_vk("KP_Add"), 0x6B)
+        self.assertEqual(app.hotkey_keysym_to_vk("a"), ord("A"))
+        self.assertIsNone(app.hotkey_keysym_to_vk("NoSuchKey"))
+
+    def test_hotkey_format_order(self):
+        self.assertEqual(
+            app.format_hotkey("F8", app.MOD_CONTROL | app.MOD_SHIFT),
+            "Ctrl+Shift+F8",
+        )
+
+    def test_default_hotkey_is_plain_end(self):
+        self.assertEqual(app.format_hotkey("End", 0), "End")
+
+    def test_apply_hotkey_updates_all_labels_and_persists_normalized_modifiers(self):
+        class FakeVar:
+            def __init__(self):
+                self.value = None
+
+            def set(self, value):
+                self.value = value
+
+        fake = SimpleNamespace(
+            hotkey_display_var=FakeVar(),
+            hotkey_summary_var=FakeVar(),
+            hotkey_var=FakeVar(),
+            _save_settings=Mock(),
+        )
+        with patch.object(app, "write_launch_log"):
+            app.CompanionApp._apply_hotkey(
+                fake, "End", app.VK_END, app.MOD_CONTROL | app.MOD_ALT | 0x0080
+            )
+
+        self.assertEqual(fake.hotkey_key, "End")
+        self.assertEqual(fake.hotkey_vk, app.VK_END)
+        self.assertEqual(fake.hotkey_modifiers, app.MOD_CONTROL | app.MOD_ALT)
+        self.assertEqual(fake.hotkey_display_var.value, "Ctrl+Alt+End")
+        self.assertEqual(fake.hotkey_summary_var.value, "Клавиша Ctrl+Alt+End")
+        self.assertIn("Ctrl+Alt+End", fake.hotkey_var.value)
+        fake._save_settings.assert_called_once_with()
+
+    def test_reset_hotkey_requests_plain_end(self):
+        calls = []
+        fake = SimpleNamespace(
+            running=False,
+            _apply_hotkey=lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+        app.CompanionApp._reset_hotkey(fake)
+        self.assertEqual(
+            calls,
+            [(("End", app.VK_END, 0), {"log_action": "reset to default"})],
+        )
+
+
+    def test_switch_state_labels_are_explicit(self):
+        self.assertEqual(app.switch_state_label(True), "ВКЛ")
+        self.assertEqual(app.switch_state_label(False), "ВЫКЛ")
+
+    def test_maximize_button_toggles_between_normal_and_zoomed(self):
+        class FakeRoot:
+            def __init__(self):
+                self.current_state = "normal"
+            def state(self, value=None):
+                if value is not None:
+                    self.current_state = value
+                return self.current_state
+
+        fake = SimpleNamespace(root=FakeRoot())
+        app.CompanionApp._toggle_maximize(fake)
+        self.assertEqual(fake.root.current_state, "zoomed")
+        app.CompanionApp._toggle_maximize(fake)
+        self.assertEqual(fake.root.current_state, "normal")
+
+    def test_maximize_falls_back_to_zoomed_attribute_when_state_is_unavailable(self):
+        class FakeRoot:
+            def __init__(self):
+                self.zoomed = False
+            def state(self, value=None):
+                raise app.tk.TclError("wm state zoomed is unsupported")
+            def attributes(self, name, value=...):
+                if name != "-zoomed":
+                    raise app.tk.TclError("unknown attribute")
+                if value is not ...:
+                    self.zoomed = bool(value)
+                return self.zoomed
+
+        fake = SimpleNamespace(root=FakeRoot())
+        app.CompanionApp._toggle_maximize(fake)
+        self.assertTrue(fake.root.zoomed)
+        app.CompanionApp._toggle_maximize(fake)
+        self.assertFalse(fake.root.zoomed)
+
+    def test_topbar_maximize_icon_is_wired_to_window_maximize(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self._header_button(controls, "◇", self._toggle_maximize, width=58)', source)
+        self.assertNotIn('self._header_button(controls, "◇", self._toggle_topmost, width=58)', source)
+
+    def test_auto_scale_uses_window_dimensions_and_stays_between_85_and_125(self):
+        self.assertEqual(app.calculate_auto_ui_scale(996, 632), 1.0)
+        self.assertEqual(app.calculate_auto_ui_scale(824, 612), 0.85)
+        self.assertEqual(app.calculate_auto_ui_scale(1920, 1200), 1.25)
+        self.assertEqual(app.calculate_auto_ui_scale(900, 580), 0.9)
+        self.assertGreaterEqual(app.calculate_auto_ui_scale(1, 1), 0.85)
+        self.assertLessEqual(app.calculate_auto_ui_scale(10000, 10000), 1.25)
+
+    def test_manual_zoom_controls_are_replaced_by_automatic_scale(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('Автомасштаб · {round(self.ui_scale * 100)}%', source)
+        self.assertIn('автоматически подстраивается под окно в диапазоне 85–125%', source)
+        self.assertNotIn('self._header_button(zoom_row,', source)
+        self.assertNotIn('def _zoom_in(', source)
+        self.assertNotIn('def _zoom_out(', source)
+        self.assertNotIn('def _change_ui_scale(', source)
+        self.assertNotIn('def _reset_ui_scale(', source)
+
+    def test_legacy_saved_ui_scale_is_ignored(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('ui_scale is now derived from the current window size.', source)
+        self.assertIn('legacy manually-saved value from older releases.', source)
+        self.assertIn('self.ui_scale = 1.0', source)
+
+    def test_copy_all_logs_sends_entire_text_to_clipboard(self):
+        class FakeWidget:
+            def winfo_exists(self):
+                return True
+            def get(self, start, end):
+                self.assertion = (start, end)
+                return "line one\nline two"
+        widget = FakeWidget()
+        root = SimpleNamespace(
+            clipboard_clear=Mock(), clipboard_append=Mock(), update_idletasks=Mock()
+        )
+        fake = SimpleNamespace(log_text_widget=widget, root=root)
+        result = app.CompanionApp._copy_log_text(fake, selection_only=False)
+        self.assertEqual(result, "break")
+        self.assertEqual(widget.assertion, ("1.0", "end-1c"))
+        root.clipboard_clear.assert_called_once_with()
+        root.clipboard_append.assert_called_once_with("line one\nline two")
+        root.update_idletasks.assert_called_once_with()
+
+    def test_copy_selected_logs_does_nothing_without_selection(self):
+        class FakeWidget:
+            def winfo_exists(self):
+                return True
+            def get(self, start, end):
+                raise app.tk.TclError("no selection")
+        root = SimpleNamespace(clipboard_clear=Mock(), clipboard_append=Mock(), update_idletasks=Mock())
+        fake = SimpleNamespace(log_text_widget=FakeWidget(), root=root)
+        self.assertEqual(app.CompanionApp._copy_log_text(fake, selection_only=True), "break")
+        root.clipboard_clear.assert_not_called()
+        root.clipboard_append.assert_not_called()
+
+
+    def test_active_tappo_cdp_value_is_excluded_from_cleanup_list(self):
+        fake = SimpleNamespace(launch_cdp_port=45678)
+        entries = [
+            {"hive": "HKLM", "value": "--remote-debugging-port=45678"},
+            {"hive": "HKLM", "value": "--remote-debugging-port=12345"},
+            {"hive": "HKCU", "value": "--remote-debugging-port=23456"},
+        ]
+        stale = app.CompanionApp._stale_legacy_cdp_entries(fake, entries)
+        self.assertEqual(stale, entries[1:])
+
+    def test_cleanup_does_not_remove_active_tappo_cdp_setting(self):
+        fake = SimpleNamespace(
+            launch_pending=False,
+            launch_cdp_port=45678,
+            root=object(),
+            _refresh_tappo_launch_controls=Mock(),
+        )
+        fake._stale_legacy_cdp_entries = lambda entries=None: app.CompanionApp._stale_legacy_cdp_entries(fake, entries)
+        active = [{"hive": "HKLM", "value": "--remote-debugging-port=45678"}]
+        with patch.object(app, "is_tappo_running", return_value=False):
+            with patch.object(app.tappo_cdp, "find_legacy_cdp_entries", return_value=active):
+                with patch.object(app.messagebox, "showwarning") as warning:
+                    with patch.object(app.messagebox, "askyesno") as askyesno:
+                        app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[0], "Очистка пока недоступна")
+        askyesno.assert_not_called()
+        fake._refresh_tappo_launch_controls.assert_not_called()
+
+    def test_cleanup_refuses_to_run_while_tappo_is_running(self):
+        fake = SimpleNamespace(
+            launch_pending=False,
+            launch_cdp_port=None,
+            root=object(),
+        )
+        with patch.object(app, "is_tappo_running", return_value=True):
+            with patch.object(app.messagebox, "showwarning") as warning:
+                with patch.object(app.tappo_cdp, "find_legacy_cdp_entries") as find_entries:
+                    app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[0], "Очистка пока недоступна")
+        find_entries.assert_not_called()
+
+    def test_windows_alt_uses_windows_keypress_mask_only(self):
+        self.assertEqual(
+            app.tkinter_state_to_hotkey_modifiers(0x20000, "win32"),
+            app.MOD_ALT,
+        )
+        # On Windows these bits can represent other keyboard state; they must
+        # not silently turn a plain key into Alt+Key.
+        self.assertEqual(app.tkinter_state_to_hotkey_modifiers(0x0008, "win32"), 0)
+        self.assertEqual(app.tkinter_state_to_hotkey_modifiers(0x0080, "win32"), 0)
+
+    def test_windows_hotkey_modifiers_can_be_combined(self):
+        state = 0x20000 | 0x0004 | 0x0001
+        self.assertEqual(
+            app.tkinter_state_to_hotkey_modifiers(state, "win32"),
+            app.MOD_ALT | app.MOD_CONTROL | app.MOD_SHIFT,
+        )
+
+    def test_x11_alt_masks_remain_supported(self):
+        self.assertEqual(
+            app.tkinter_state_to_hotkey_modifiers(0x0008, "linux"),
+            app.MOD_ALT,
+        )
+        self.assertEqual(
+            app.tkinter_state_to_hotkey_modifiers(0x0080, "linux"),
+            app.MOD_ALT,
+        )
+
+    def test_hotkey_state_ignores_unrelated_bits(self):
+        self.assertEqual(
+            app.tkinter_state_to_hotkey_modifiers(0x0002 | 0x0010 | 0x0100, "win32"),
+            0,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

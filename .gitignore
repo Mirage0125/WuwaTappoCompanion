@@ -1,0 +1,36 @@
+# Python caches and local test output
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# PyInstaller output
+build/
+dist/
+*.spec
+
+# Local executables and installer artifacts
+*.exe
+*.msi
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Application-local settings and logs (normally stored under %LOCALAPPDATA%)
+settings.json
+*.log
+
+# User-provided font files: keep them local unless redistribution rights are clear.
+fonts/*
+!fonts/README_RU.txt
+!fonts/.gitkeep
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

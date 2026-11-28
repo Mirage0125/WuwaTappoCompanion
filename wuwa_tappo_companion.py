@@ -1,0 +1,4014 @@
+﻿# -*- coding: utf-8 -*-
+"""Wuwa Tappo Companion — AFK click farming and native chest collection.
+
+The monitor reads Tappo state through local WebView2/CDP. AFK mode can send
+Chromium input directly to the pet's live DOM bounds or use an optional physical
+screen-coordinate clicker. It also opens eligible native chest buttons. It never
+calls game APIs or reads credentials.
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import shutil
+import json
+import os
+import re
+import socket
+import uuid
+import subprocess
+import sys
+import webbrowser
+import threading
+import time
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
+from ctypes import wintypes
+from typing import Optional
+
+import tappo_cdp
+from update_checker import LatestRelease, check_for_update
+
+APP_NAME = "Wuwa Tappo Companion"
+VERSION = "1.6.3"
+GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
+UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
+
+# Cumulative-click file format documented by LilaS-tw/wuwa-tappo-auto.
+# This application independently implements a read-only reader for that format.
+CLICK_XOR_KEY = b"kuro-mc-cumulative-click-v1"
+CLICK_FILE_PATTERN = "cumulative_click_*.dat"
+TAPPO_EXE_NAMES = {"wuwatappo.exe", "wuwa tappo.exe"}
+
+DEFAULT_INTERVAL_MS = 100
+MIN_INTERVAL_MS = 20
+MAX_INTERVAL_MS = 5000
+POLL_MS = 1000
+CDP_POLL_MS = 2000
+AFK_POLL_SECONDS = 2.0
+CHEST_READY_GRACE_SECONDS = 2.0
+CHEST_CLICK_COST = 1000
+CHEST_RETRY_SECONDS = 10.0
+CHEST_CONFIRM_SECONDS = 10.0
+CHEST_MAX_ATTEMPTS = 5
+CHEST_DOM_SIDE = {"lower": "left", "upper": "right"}
+PHYSICAL_CLICK_VERIFY_SECONDS = 4.0
+PHYSICAL_CLICK_MIN_ATTEMPTS = 1
+
+MODE_BOTH = "both"
+MODE_FARM_ONLY = "farm_only"
+MODE_CLICKER_ONLY = "clicker_only"
+VALID_MODES = {MODE_BOTH, MODE_FARM_ONLY, MODE_CLICKER_ONLY}
+MODE_LABELS = {
+    MODE_BOTH: "Автофарм + автокликер",
+    MODE_FARM_ONLY: "Только автофарм",
+    MODE_CLICKER_ONLY: "Только автокликер",
+}
+
+
+# All custom rounded UI surfaces use the same visible contour thickness.
+# 2.5 logical pixels gives a clear, stable border at the supported UI scales.
+UI_OUTLINE_WIDTH = 2.5
+UI_BASE_WIDTH = 996
+UI_BASE_HEIGHT = 632
+UI_SCALE_MIN = 0.85
+UI_SCALE_MAX = 1.25
+
+
+def calculate_auto_ui_scale(width: int, height: int) -> float:
+    """Fit the UI to the available window size, clamped to 85–125%."""
+    width_ratio = max(1, int(width)) / UI_BASE_WIDTH
+    height_ratio = max(1, int(height)) / UI_BASE_HEIGHT
+    fitted = min(width_ratio, height_ratio)
+    return round(max(UI_SCALE_MIN, min(UI_SCALE_MAX, fitted)), 2)
+
+
+def rounded_frame_outline_bounds(
+    canvas_width: float,
+    canvas_height: float,
+    padx: float,
+    pady: float,
+    border_width: float = UI_OUTLINE_WIDTH,
+) -> tuple[float, float, float, float]:
+    """Return contour bounds inside the padded Canvas, aligned to the Frame.
+
+    Tk's default place bordermode clips a child Canvas to the Frame's interior
+    area after padx/pady. RoundedFrame uses bordermode='outside' so the Canvas
+    can overdraw those inner margins; the contour compensates for that offset.
+    """
+    stroke = max(0.5, float(border_width))
+    gutter = stroke / 2.0 + 0.5  # Keep the whole antialiased stroke on-canvas.
+    pad_x = max(0.0, float(padx))
+    pad_y = max(0.0, float(pady))
+    width = max(1.0, float(canvas_width))
+    height = max(1.0, float(canvas_height))
+    left = pad_x + gutter
+    top = pad_y + gutter
+    right = max(left + 1.0, width - pad_x - gutter)
+    bottom = max(top + 1.0, height - pad_y - gutter)
+    return left, top, right, bottom
+
+
+def mode_features(mode: str) -> tuple[bool, bool]:
+    """Return (clicker_enabled, chest_collector_enabled) for a user mode."""
+    if mode not in VALID_MODES:
+        raise ValueError(f"Неизвестный режим Companion: {mode}")
+    return mode != MODE_FARM_ONLY, mode != MODE_CLICKER_ONLY
+
+
+def mode_requires_cdp(mode: str) -> bool:
+    """Only modes that collect chests require a live, logged-in CDP session."""
+    _clicker_enabled, collector_enabled = mode_features(mode)
+    return collector_enabled
+
+
+def switch_state_label(enabled: bool) -> str:
+    """Return a clear on/off label for the image-backed settings switches."""
+    return "ВКЛ" if bool(enabled) else "ВЫКЛ"
+
+
+def get_dynamic_loopback_port() -> int:
+    """Ask Windows for an unused dynamic TCP port on the loopback interface."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def app_resource_path(filename: str) -> Path:
+    """Resolve a bundled resource both in source and PyInstaller builds."""
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return bundle_root / filename
+
+
+def load_private_fonts(root: tk.Tk) -> tuple[list[Path], Optional[str]]:
+    """Load bundled fonts privately for this process; never install system-wide."""
+    if not IS_WINDOWS:
+        return [], None
+    fonts_dir = app_resource_path("fonts")
+    if not fonts_dir.is_dir():
+        return [], None
+    try:
+        before = set(tkfont.families(root))
+    except tk.TclError:
+        before = set()
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    add_font = gdi32.AddFontResourceExW
+    add_font.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    add_font.restype = ctypes.c_int
+    loaded: list[Path] = []
+    for path in sorted(fonts_dir.iterdir()):
+        if path.suffix.lower() in {".ttf", ".otf", ".ttc"} and path.is_file():
+            if add_font(str(path), 0x10, None):  # FR_PRIVATE
+                loaded.append(path)
+    if not loaded:
+        return [], None
+    try:
+        root.update_idletasks()
+        after = set(tkfont.families(root))
+    except tk.TclError:
+        after = set()
+    # The supplied UI package defines Faberge as the Russian interface face.
+    # Lagu Sans is bundled alongside it for a future English UI. Prefer the
+    # explicit Russian family instead of whichever face Windows enumerates first.
+    preferred = ("Faberge", "LaguSans-Regular", "Lagu Sans")
+    selected = next((family for family in preferred if family in after), None)
+    if selected is None:
+        newly_visible = sorted(after - before)
+        selected = newly_visible[0] if newly_visible else None
+    return loaded, selected
+
+def unload_private_fonts(paths: list[Path]) -> None:
+    if not IS_WINDOWS or not paths:
+        return
+    try:
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        remove_font = gdi32.RemoveFontResourceExW
+        remove_font.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+        remove_font.restype = wintypes.BOOL
+        for path in paths:
+            remove_font(str(path), 0x10, None)  # FR_PRIVATE
+    except (AttributeError, OSError):
+        pass
+
+
+def _powershell_single_quote(value: str | Path | int) -> str:
+    """Return a PowerShell single-quoted string literal."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_powershell_encoded_arguments(
+    script_path: Path,
+    named_values: dict[str, str | int],
+    fallback_trace_path: Path,
+    diagnostic_path: Path,
+    status_path: Path,
+) -> str:
+    """Build a robust encoded bootstrap command for Windows PowerShell.
+
+    Using -EncodedCommand avoids the different quoting rules between the
+    Windows C runtime and Windows PowerShell's command-line parser. The
+    bootstrap writes a marker before invoking the actual helper and records
+    parser/runtime failures that would otherwise leave no helper log.
+    """
+    if "ExecutablePath" not in named_values or "Port" not in named_values:
+        raise ValueError("Для elevated helper нужны параметры ExecutablePath и Port")
+
+    helper_literal = _powershell_single_quote(script_path)
+    fallback_literal = _powershell_single_quote(fallback_trace_path)
+    diagnostic_literal = _powershell_single_quote(diagnostic_path)
+    status_literal = _powershell_single_quote(status_path)
+
+    parameter_lines = ["$helperArguments = @{"]
+    for name, value in named_values.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+            raise ValueError(f"Недопустимое имя параметра PowerShell: {name}")
+        rendered = str(int(value)) if isinstance(value, int) else _powershell_single_quote(value)
+        parameter_lines.append(f"    {name} = {rendered}")
+    parameter_lines.append("}")
+
+    bootstrap = "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        f"$bootstrapTrace = {fallback_literal}",
+        f"$diagnosticPath = {diagnostic_literal}",
+        f"$statusPath = {status_literal}",
+        f"$helperPath = {helper_literal}",
+        "$bootstrapLine = '[{0}] POWERSHELL BOOTSTRAP STARTED' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')",
+        "foreach ($logPath in @($bootstrapTrace, $diagnosticPath)) {",
+        "    try { [System.IO.File]::AppendAllText($logPath, $bootstrapLine + [Environment]::NewLine, [System.Text.Encoding]::UTF8) } catch { }",
+        "}",
+        *parameter_lines,
+        "try {",
+        "    & $helperPath @helperArguments",
+        "}",
+        "catch {",
+        "    $errorText = $_.Exception.ToString()",
+        "    $errorLine = '[{0}] BOOTSTRAP ERROR: {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $errorText",
+        "    foreach ($logPath in @($bootstrapTrace, $diagnosticPath)) {",
+        "        try { [System.IO.File]::AppendAllText($logPath, $errorLine + [Environment]::NewLine, [System.Text.Encoding]::UTF8) } catch { }",
+        "    }",
+        "    try {",
+        "        $parent = Split-Path -Parent $statusPath",
+        "        if (-not (Test-Path -LiteralPath $parent)) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }",
+        "        $payload = @{ status = 'error'; stage = 'powershell-bootstrap'; error = $errorText; time = (Get-Date).ToString('o') } | ConvertTo-Json -Compress",
+        "        [System.IO.File]::WriteAllText($statusPath, $payload, [System.Text.UTF8Encoding]::new($false))",
+        "    } catch {",
+        "        $statusError = '[{0}] BOOTSTRAP STATUS WRITE FAILED: {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $_.Exception.Message",
+        "        try { [System.IO.File]::AppendAllText($bootstrapTrace, $statusError + [Environment]::NewLine, [System.Text.Encoding]::UTF8) } catch { }",
+        "    }",
+        "    exit 1",
+        "}",
+    ])
+    encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
+    return subprocess.list2cmdline([
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+        "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded,
+    ])
+
+
+def _elevated_helper_has_started(marker_paths: list[Path] | tuple[Path, ...]) -> bool:
+    """Recognize a helper-owned marker, not Companion's pre-created fallback trace."""
+    for marker in marker_paths:
+        try:
+            content = marker.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if "HELPER STARTED" in content or "POWERSHELL BOOTSTRAP STARTED" in content or "PID=" in content:
+            return True
+        try:
+            payload = json.loads(content)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(payload, dict) and payload.get("status") in {
+            "helper-started", "closing-existing", "preparing", "started", "ready", "unverified", "error", "close-failed", "exited"
+        }:
+            return True
+    return False
+
+
+def wait_for_elevated_helper_start(
+    process_handle,
+    marker_paths: list[Path] | tuple[Path, ...],
+    timeout: float = 10.0,
+) -> None:
+    """Wait for the exact elevated PowerShell process to prove its script started."""
+    kernel32_local = ctypes.WinDLL("kernel32", use_last_error=True)
+    wait_for_single = kernel32_local.WaitForSingleObject
+    wait_for_single.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait_for_single.restype = wintypes.DWORD
+    get_exit_code = kernel32_local.GetExitCodeProcess
+    get_exit_code.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    get_exit_code.restype = wintypes.BOOL
+    terminate_process = kernel32_local.TerminateProcess
+    terminate_process.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    terminate_process.restype = wintypes.BOOL
+
+    wait_object_0 = 0x00000000
+    wait_timeout = 0x00000102
+    wait_failed = 0xFFFFFFFF
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        if _elevated_helper_has_started(marker_paths):
+            return
+        result = wait_for_single(process_handle, 100)
+        if result == wait_object_0:
+            exit_code = wintypes.DWORD()
+            if not get_exit_code(process_handle, ctypes.byref(exit_code)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            raise OSError(
+                f"Повышенный PowerShell завершился до запуска helper (код {exit_code.value}). "
+                "Проверь журнал запуска и путь к локальной папке Companion."
+            )
+        if result not in (wait_timeout, wait_object_0):
+            if result == wait_failed:
+                raise ctypes.WinError(ctypes.get_last_error())
+            raise OSError(f"Неизвестный результат ожидания PowerShell: 0x{result:08X}")
+
+    # The helper writes its first marker before touching the registry or starting
+    # Tappo. If it has not done so, terminate only this exact orphaned PowerShell.
+    if not terminate_process(process_handle, 0xE0000001):
+        raise ctypes.WinError(ctypes.get_last_error())
+    termination_wait = wait_for_single(process_handle, 1000)
+    if termination_wait != wait_object_0:
+        raise OSError("PowerShell-helper не подтвердил завершение после тайм-аута запуска.")
+    raise TimeoutError(
+        f"PowerShell был запущен с UAC, но helper не подтвердил старт за {timeout:.0f} секунд. "
+        "Неизвестный процесс не продолжит работу; временные настройки Tappo не создавались. "
+        "Подробности сохранены в резервном trace."
+    )
+
+
+def shell_execute_elevated(
+    executable: str,
+    parameters: str,
+    working_directory: str = "",
+    startup_markers: Optional[list[Path] | tuple[Path, ...]] = None,
+    startup_timeout: float = 10.0,
+) -> None:
+    """Run a helper with UAC elevation; optionally verify its script starts."""
+    if not IS_WINDOWS:
+        raise OSError("Повышенный запуск доступен только в Windows.")
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", ctypes.c_ulong),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    info.lpVerb = "runas"
+    info.lpFile = executable
+    info.lpParameters = parameters
+    info.lpDirectory = working_directory or None
+    info.nShow = 0  # SW_HIDE; PowerShell helper reports errors with a message box.
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        if info.hProcess:
+            kernel32.CloseHandle(info.hProcess)
+        if error == 1223:
+            raise PermissionError("Запрос UAC был отменён. Wuwa Tappo не запускался.")
+        raise ctypes.WinError(error)
+
+    if not info.hProcess:
+        raise OSError("Windows запустила PowerShell, но не вернула дескриптор процесса для проверки helper.")
+    try:
+        if startup_markers:
+            wait_for_elevated_helper_start(info.hProcess, startup_markers, startup_timeout)
+    finally:
+        kernel32.CloseHandle(info.hProcess)
+
+
+def powershell_executable() -> str:
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    return str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+HOTKEY_ID = 0xCA71
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+PM_NOREMOVE = 0x0000
+VK_END = 0x23
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+HOTKEY_VK_MAP = {
+    "BackSpace":0x08,"Tab":0x09,"Return":0x0D,"Pause":0x13,"Escape":0x1B,
+    "space":0x20,"Prior":0x21,"Page_Up":0x21,"Next":0x22,"Page_Down":0x22,
+    "End":0x23,"Home":0x24,"Left":0x25,"Up":0x26,"Right":0x27,"Down":0x28,
+    "Print":0x2C,"Insert":0x2D,"Delete":0x2E,"minus":0xBD,"equal":0xBB,
+    "comma":0xBC,"period":0xBE,"slash":0xBF,"semicolon":0xBA,
+    "apostrophe":0xDE,"quotedbl":0xDE,"bracketleft":0xDB,"braceleft":0xDB,
+    "bracketright":0xDD,"braceright":0xDD,"backslash":0xDC,"bar":0xDC,
+    "grave":0xC0,"asciitilde":0xC0,"plus":0xBB,"underscore":0xBD,
+    "colon":0xBA,"less":0xBC,"greater":0xBE,"question":0xBF,
+    "Caps_Lock":0x14,"Num_Lock":0x90,"Scroll_Lock":0x91,
+    "Menu":0x5D,"KP_Enter":0x0D,"KP_Add":0x6B,"KP_Subtract":0x6D,
+    "KP_Multiply":0x6A,"KP_Divide":0x6F,"KP_Decimal":0x6E,
+}
+
+def hotkey_keysym_to_vk(keysym: str) -> Optional[int]:
+    """Map a Tk keysym to a Windows virtual-key code."""
+    if not keysym:
+        return None
+    if len(keysym) == 1:
+        char = keysym.upper()
+        if "A" <= char <= "Z" or "0" <= char <= "9":
+            return ord(char)
+    if keysym in HOTKEY_VK_MAP:
+        return HOTKEY_VK_MAP[keysym]
+    match = re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", keysym, re.IGNORECASE)
+    if match:
+        return 0x70 + int(match.group(1)) - 1
+    match = re.fullmatch(r"KP_([0-9])", keysym)
+    if match:
+        return 0x60 + int(match.group(1))
+    return None
+
+def tkinter_state_to_hotkey_modifiers(state: int, platform_name: Optional[str] = None) -> int:
+    """Convert Tk's event.state bits to RegisterHotKey modifier flags.
+
+    Tk uses different Alt state bits on Windows and X11-like systems. On
+    Windows, 0x0008/0x0080 are not reliable Alt indicators for KeyPress events;
+    the Alt key is reported as 0x20000. Treating those unrelated bits as Alt
+    made ordinary keys appear as Alt+Key on some keyboard states.
+    """
+    try:
+        state = int(state)
+    except (TypeError, ValueError):
+        return 0
+
+    platform_name = platform_name or sys.platform
+    modifiers = 0
+    if state & 0x0004:  # Tk ControlMask
+        modifiers |= MOD_CONTROL
+    if state & 0x0001:  # Tk ShiftMask
+        modifiers |= MOD_SHIFT
+
+    if platform_name.startswith("win"):
+        alt_mask = 0x20000  # Tk's Windows KeyPress Alt state
+    else:
+        alt_mask = 0x0008 | 0x0080  # Mod1 / right-hand Alt on X11-like systems
+    if state & alt_mask:
+        modifiers |= MOD_ALT
+    return modifiers
+
+
+def format_hotkey(key: str, modifiers: int) -> str:
+    parts = []
+    if modifiers & MOD_CONTROL: parts.append("Ctrl")
+    if modifiers & MOD_ALT: parts.append("Alt")
+    if modifiers & MOD_SHIFT: parts.append("Shift")
+    parts.append(key)
+    return "+".join(parts)
+
+
+@dataclass(frozen=True)
+class ClickSnapshot:
+    count: int
+    environment: str
+    modified_ns: int
+    path: Path
+
+
+def decode_click_bytes(raw: bytes) -> dict:
+    """Decode the Tappo local XOR-encoded JSON payload."""
+    if not raw:
+        raise ValueError("empty click file")
+    decoded = bytes(byte ^ CLICK_XOR_KEY[index % len(CLICK_XOR_KEY)]
+                    for index, byte in enumerate(raw))
+    data = json.loads(decoded.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("click file payload is not an object")
+    return data
+
+
+def read_click_file(path: Path) -> Optional[ClickSnapshot]:
+    """Read one click file. Never writes to or locks the source file."""
+    try:
+        stat = path.stat()
+        raw = path.read_bytes()
+        data = decode_click_bytes(raw)
+        count = data.get("count")
+        environment = data.get("environment")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None
+        if not isinstance(environment, str) or not environment.strip():
+            return None
+        # The file name and payload should describe the same environment.
+        expected = path.stem.removeprefix("cumulative_click_")
+        if expected and environment != expected:
+            return None
+        return ClickSnapshot(count, environment, stat.st_mtime_ns, path)
+    except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def should_fallback_to_cdp(target_selected: bool, physical_attempts: int,
+                           baseline_clicks: Optional[int], current_clicks: Optional[int],
+                           elapsed_seconds: float) -> bool:
+    """Choose the CDP backup only when physical clicks are not being counted."""
+    if not target_selected or physical_attempts < PHYSICAL_CLICK_MIN_ATTEMPTS:
+        return False
+    if elapsed_seconds < PHYSICAL_CLICK_VERIFY_SECONDS:
+        return False
+    if not isinstance(current_clicks, int) or isinstance(current_clicks, bool):
+        # Without a live counter there is no evidence that physical clicks failed.
+        # Keep the physical clicker running; a CDP fallback can be evaluated once
+        # the monitor has a comparable counter snapshot.
+        return False
+    if not isinstance(baseline_clicks, int) or isinstance(baseline_clicks, bool):
+        return False
+    return current_clicks <= baseline_clicks
+
+
+def find_click_file(appdata: Optional[Path] = None) -> Optional[ClickSnapshot]:
+    """Find the newest valid Wuwa Tappo click file across installed profiles."""
+    root = appdata or Path(os.environ.get("APPDATA", ""))
+    if not str(root) or not root.is_dir():
+        return None
+
+    candidates: list[ClickSnapshot] = []
+    # Known Wuwa Tappo package folders. Only direct children are inspected.
+    try:
+        folders = list(root.glob("com.kuro.wuwatappo.*"))
+    except OSError:
+        return None
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        try:
+            paths = list(folder.glob(CLICK_FILE_PATTERN))
+        except OSError:
+            continue
+        for path in paths:
+            snapshot = read_click_file(path)
+            if snapshot is not None:
+                candidates.append(snapshot)
+    return max(candidates, key=lambda item: item.modified_ns) if candidates else None
+
+
+def settings_path() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    folder = base / "WuwaTappoCompanion"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "settings.json"
+
+
+# Each Companion process writes into its own session folder. Previous sessions
+# are retained as complete archives, including both normal and helper logs.
+_LOG_SESSION_ID = time.strftime("%Y%m%d-%H%M%S", time.localtime()) + "-" + uuid.uuid4().hex[:8]
+MAX_ARCHIVED_LOG_SESSIONS = 10
+_LOG_SESSION_LOCK_STREAM = None
+_LOG_SESSION_LOCK_NAME = ".active.lock"
+_LOG_SESSION_FOLDER_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
+
+
+def log_root_path() -> Path:
+    folder = settings_path().parent / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def log_session_path() -> Path:
+    folder = log_root_path() / _LOG_SESSION_ID
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _lock_log_session(stream) -> None:
+    """Lock one byte for this process so cleanup cannot remove a live session."""
+    stream.seek(0, os.SEEK_END)
+    if stream.tell() == 0:
+        stream.write(b"\0")
+        stream.flush()
+    stream.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_log_session(stream) -> None:
+    try:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _try_lock_archived_session(folder: Path):
+    """Return a lock stream for an inactive archive, or None if it is in use."""
+    stream = None
+    try:
+        stream = (folder / _LOG_SESSION_LOCK_NAME).open("a+b")
+        _lock_log_session(stream)
+        return stream
+    except OSError:
+        if stream is not None:
+            stream.close()
+        # An inaccessible or locked folder is kept rather than risking deletion.
+        return None
+
+
+def prune_archived_log_sessions(
+    current_session_id: Optional[str] = None,
+    max_archived: int = MAX_ARCHIVED_LOG_SESSIONS,
+    root: Optional[Path] = None,
+) -> int:
+    """Keep the newest archives and remove older inactive session folders.
+
+    The current session is never considered for deletion. Folders with an active
+    process lock are also protected. Only folders matching our generated session
+    naming scheme are managed; unrelated files/folders are left untouched.
+    """
+    if max_archived < 0:
+        raise ValueError("Лимит архивов не может быть отрицательным")
+    archive_root = root or log_root_path()
+    current_id = current_session_id or _LOG_SESSION_ID
+    try:
+        folders = [
+            path for path in archive_root.iterdir()
+            if path.is_dir() and not path.is_symlink()
+            and path.name != current_id
+            and _LOG_SESSION_FOLDER_RE.fullmatch(path.name)
+        ]
+    except OSError:
+        return 0
+
+    inactive = []
+    for folder in folders:
+        lock_stream = _try_lock_archived_session(folder)
+        if lock_stream is not None:
+            # Session IDs begin with a sortable local timestamp.
+            inactive.append((folder.name, folder, lock_stream))
+
+    inactive.sort(key=lambda item: item[0], reverse=True)
+    removed = 0
+    for _session_key, folder, lock_stream in inactive[max_archived:]:
+        _unlock_log_session(lock_stream)
+        lock_stream.close()
+        try:
+            shutil.rmtree(folder)
+            removed += 1
+        except OSError:
+            # A locked/otherwise undeletable archive remains available for diagnosis.
+            pass
+
+    for _session_key, _folder, lock_stream in inactive[:max_archived]:
+        _unlock_log_session(lock_stream)
+        lock_stream.close()
+    return removed
+
+
+def activate_log_session() -> None:
+    """Protect this process' current log folder, then prune older archives."""
+    global _LOG_SESSION_LOCK_STREAM
+    if _LOG_SESSION_LOCK_STREAM is not None:
+        return
+    try:
+        stream = (log_session_path() / _LOG_SESSION_LOCK_NAME).open("a+b")
+        _lock_log_session(stream)
+    except OSError:
+        if "stream" in locals():
+            stream.close()
+        # Logging must continue even if the lock cannot be established.
+        return
+    _LOG_SESSION_LOCK_STREAM = stream
+    prune_archived_log_sessions(current_session_id=_LOG_SESSION_ID)
+
+
+def launch_log_path() -> Path:
+    return log_session_path() / "companion.log"
+
+
+def helper_log_path(port: int) -> Path:
+    """Return the helper log path inside this process' isolated log session."""
+    if not 1 <= int(port) <= 65535:
+        raise ValueError("Недопустимый локальный порт helper")
+    return log_session_path() / f"helper-{int(port)}.log"
+
+
+def write_launch_log(message: str) -> None:
+    """Append a timestamped event to this Companion process' private log session."""
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        with launch_log_path().open("a", encoding="utf-8") as stream:
+            stream.write(f"[{stamp}] {message}\n")
+    except Exception:
+        # Diagnostics must never prevent startup or interrupt the main UI.
+        pass
+
+
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "Wuwa Tappo Companion"
+
+def build_autostart_command() -> str:
+    """Build a per-user Windows startup command for this exact installation."""
+    if not IS_WINDOWS:
+        raise OSError("Автозапуск Windows доступен только в Windows.")
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([str(Path(sys.executable).resolve())])
+    script = Path(__file__).resolve().with_name("Start.vbs")
+    if not script.is_file():
+        raise FileNotFoundError("Не найден Start.vbs рядом с приложением.")
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    wscript = system_root / "System32" / "wscript.exe"
+    return subprocess.list2cmdline([str(wscript), "//B", "//NoLogo", str(script)])
+
+def read_autostart_command() -> Optional[str]:
+    if not IS_WINDOWS:
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0,
+            winreg.KEY_QUERY_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0),
+        ) as key:
+            value, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            return value if isinstance(value, str) else None
+    except FileNotFoundError:
+        return None
+
+def set_autostart_enabled(enabled: bool, expected_command: Optional[str] = None) -> Optional[str]:
+    """Enable/disable only this app's HKCU Run value; never overwrite foreign entries."""
+    if not IS_WINDOWS:
+        raise OSError("Автозапуск Windows доступен только в Windows.")
+    import winreg
+    access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0)
+    if enabled:
+        command = build_autostart_command()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, access) as key:
+            try:
+                current, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                current = None
+            if current is not None and current != command:
+                raise RuntimeError(
+                    "В автозапуске уже есть другая запись WuwaTappoCompanion. "
+                    "Она не изменена; проверь её в Диспетчере задач."
+                )
+            winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+            verified, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            if verified != command:
+                raise RuntimeError("Windows не подтвердила сохранение записи автозапуска.")
+        return command
+
+    expected = expected_command or build_autostart_command()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, access) as key:
+            try:
+                current, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                return None
+            if current != expected:
+                raise RuntimeError(
+                    "Запись автозапуска отличается от сохранённой Companion. "
+                    "Она не удалена, чтобы не затронуть чужую настройку."
+                )
+            winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            try:
+                winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                return None
+            raise RuntimeError("Windows не подтвердила удаление записи автозапуска.")
+    except FileNotFoundError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Windows process / mouse / hotkey support
+# ---------------------------------------------------------------------------
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    ULONG_PTR = ctypes.c_size_t
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", INPUTUNION)]
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+    class MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND), ("message", wintypes.UINT),
+            ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+            ("time", wintypes.DWORD), ("pt", POINT),
+            ("lPrivate", wintypes.DWORD),
+        ]
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ULONG_PTR),
+            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+    user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    INPUT_MOUSE = 0
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+    ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def get_tappo_process_ids() -> list[int]:
+    """Return PIDs for the original Tappo executable, without reading process memory."""
+    if not IS_WINDOWS:
+        return []
+    handle = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if handle == INVALID_HANDLE_VALUE:
+        return []
+    process_ids: list[int] = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(handle, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.casefold() in TAPPO_EXE_NAMES and entry.th32ProcessID:
+                process_ids.append(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(handle, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(handle)
+    return process_ids
+
+
+def is_tappo_running() -> bool:
+    """Check for the original app process without reading process memory."""
+    return bool(get_tappo_process_ids())
+
+
+def request_tappo_close(process_ids: list[int] | tuple[int, ...]) -> int:
+    """Ask visible Tappo windows to close normally; never force-terminate the process."""
+    if not IS_WINDOWS:
+        return 0
+    wanted = {int(pid) for pid in process_ids if int(pid) > 0}
+    if not wanted:
+        return 0
+
+    requested: list[int] = []
+
+    @WNDENUMPROC
+    def enumerate_windows(hwnd, _lparam):
+        process_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+        pid = int(process_id.value)
+        if pid in wanted and user32.IsWindowVisible(hwnd):
+            if user32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+                requested.append(pid)
+        return True
+
+    user32.EnumWindows(enumerate_windows, 0)
+    return len(requested)
+
+
+def get_virtual_screen() -> tuple[int, int, int, int]:
+    if not IS_WINDOWS:
+        return 0, 0, 1280, 720
+    x = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    y = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+    height = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+    if width <= 0 or height <= 0:
+        x = y = 0
+        width = user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(1)
+    return x, y, width, height
+
+
+def send_left_click() -> None:
+    if not IS_WINDOWS:
+        raise OSError("AFK-фарм доступен только в Windows 10/11.")
+    events = (INPUT * 2)()
+    events[0].type = INPUT_MOUSE
+    events[0].mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, 0)
+    events[1].type = INPUT_MOUSE
+    events[1].mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)
+    sent = user32.SendInput(2, events, ctypes.sizeof(INPUT))
+    if sent != 2:
+        error = ctypes.get_last_error()
+        # Release explicitly if Windows only accepted the mouse-down event.
+        release = (INPUT * 1)()
+        release[0].type = INPUT_MOUSE
+        release[0].mi = MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)
+        user32.SendInput(1, release, ctypes.sizeof(INPUT))
+        raise ctypes.WinError(error)
+
+
+class RoundedFrame(tk.Frame):
+    """Container with a rounded surface painted behind its child widgets."""
+    def __init__(self, parent, *, fill: str, outside: str, outline: str,
+                 radius: int = 16, padx: int = 12, pady: int = 9,
+                 border_width: float = UI_OUTLINE_WIDTH, **kwargs):
+        super().__init__(parent, bg=outside, bd=0, highlightthickness=0,
+                         padx=padx, pady=pady, **kwargs)
+        self._round_padx = int(padx)
+        self._round_pady = int(pady)
+        self._round_fill = fill
+        self._round_outline = outline
+        self._round_radius = radius
+        self._round_border_width = max(0.5, float(border_width))
+        self._round_canvas = tk.Canvas(self, bg=outside, bd=0,
+                                       highlightthickness=0, takefocus=0)
+        # Draw through the Frame's inner padding. The default "inside" mode
+        # clips the Canvas at padx/pady, which hides its left and bottom outline.
+        self._round_canvas.place(
+            x=-self._round_padx, y=-self._round_pady,
+            relwidth=1, relheight=1,
+            width=2 * self._round_padx, height=2 * self._round_pady,
+            bordermode="outside",
+        )
+        self._round_canvas.bind("<Configure>", self._redraw_round_surface, add="+")
+        self.bind("<Configure>", lambda _event: self.after_idle(self._redraw_round_surface), add="+")
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, dict):
+            kwargs = {**cnf, **kwargs}
+            cnf = None
+        fill = kwargs.pop("fill", None)
+        outline = kwargs.pop("outline", None)
+        radius = kwargs.pop("radius", None)
+        border_width = kwargs.pop("border_width", None)
+        if "bg" in kwargs:
+            self._round_fill = kwargs["bg"]
+        if "background" in kwargs:
+            self._round_fill = kwargs["background"]
+        if fill is not None:
+            self._round_fill = fill
+        if outline is not None:
+            self._round_outline = outline
+        if radius is not None:
+            self._round_radius = int(radius)
+        if border_width is not None:
+            self._round_border_width = max(0.5, float(border_width))
+        result = super().configure(cnf, **kwargs)
+        if hasattr(self, "_round_canvas"):
+            self._redraw_round_surface()
+        return result
+
+    config = configure
+
+    def _redraw_round_surface(self, event=None):
+        canvas = self._round_canvas
+        width = max(1, event.width if event is not None else canvas.winfo_width())
+        height = max(1, event.height if event is not None else canvas.winfo_height())
+        left, top, right, bottom = rounded_frame_outline_bounds(
+            width, height, self._round_padx, self._round_pady,
+            self._round_border_width,
+        )
+        radius = max(2.0, min(float(self._round_radius), (right-left)/2, (bottom-top)/2))
+        points = [(left + radius, top), (right - radius, top)]
+        corners = (
+            (right-radius, top+radius, -90, 0),
+            (right-radius, bottom-radius, 0, 90),
+            (left+radius, bottom-radius, 90, 180),
+            (left+radius, top+radius, 180, 270),
+        )
+        import math
+        for cx, cy, start_deg, end_deg in corners:
+            for step in range(1, 25):
+                angle = math.radians(start_deg + (end_deg-start_deg)*step/24)
+                points.append((cx + radius*math.cos(angle), cy + radius*math.sin(angle)))
+            if end_deg == 0:
+                points.append((right, bottom-radius))
+            elif end_deg == 90:
+                points.append((left+radius, bottom))
+            elif end_deg == 180:
+                points.append((left, top+radius))
+        flat = [coordinate for point in points for coordinate in point]
+        canvas.delete("round-surface")
+        canvas.create_polygon(*flat, fill=self._round_fill, outline=self._round_outline,
+                              width=self._round_border_width, smooth=False,
+                              joinstyle="round", tags="round-surface")
+        canvas.tk.call("lower", canvas._w)
+
+
+
+class RoundedButton(tk.Canvas):
+    """Canvas-backed button with rounded geometry and normal Tk command semantics."""
+    OUTLINE_WIDTH = UI_OUTLINE_WIDTH
+    def __init__(self, parent, *, text="", textvariable=None, command=None,
+                 bg="#ffffff", fg="#222222", activebackground=None, activeforeground=None,
+                 font=("Georgia", 10), padx=14, pady=8, radius=13, state="normal",
+                 disabledforeground=None, cursor="hand2", anchor="center", outline=None,
+                 outside=None, **kwargs):
+        self._text = str(text)
+        self._textvariable = textvariable
+        self._command = command
+        self._fill = bg
+        self._outside = outside or bg
+        self._fg = fg
+        self._active_fill = activebackground or bg
+        self._active_fg = activeforeground or fg
+        self._font_spec = font
+        self._font_obj = None
+        self._padx = int(padx)
+        self._pady = int(pady)
+        self._radius = int(radius)
+        self._state = state
+        self._disabled_fg = disabledforeground or fg
+        self._anchor = anchor
+        self._outline = outline or bg
+        self._hovered = False
+        super().__init__(parent, bg=self._outside, bd=0, highlightthickness=0,
+                         cursor=cursor, takefocus=True, **kwargs)
+        self._refresh_font()
+        if self._textvariable is not None:
+            self._text = str(self._textvariable.get())
+            self._text_trace = self._textvariable.trace_add("write", self._refresh_text)
+        self.bind("<Configure>", self._redraw, add="+")
+        self.bind("<Enter>", self._on_enter, add="+")
+        self.bind("<Leave>", self._on_leave, add="+")
+        self.bind("<Button-1>", self._invoke_event, add="+")
+        self.bind("<Return>", self._invoke_event, add="+")
+        self.bind("<space>", self._invoke_event, add="+")
+        preferred_width, preferred_height = self._preferred_size()
+        super().configure(width=preferred_width, height=preferred_height)
+        self.after_idle(self._redraw)
+
+    def _refresh_font(self):
+        self._font_obj = tkfont.Font(self, font=self._font_spec)
+
+    def _preferred_size(self):
+        if self._font_obj is None:
+            self._refresh_font()
+        return (max(28, self._font_obj.measure(self._text) + self._padx * 2),
+                max(28, self._font_obj.metrics("linespace") + self._pady * 2))
+
+    def _refresh_text(self, *_):
+        if self._textvariable is not None:
+            self._text = str(self._textvariable.get())
+            preferred_width, _ = self._preferred_size()
+            super().configure(width=preferred_width)
+            self._redraw()
+
+    def _redraw(self, _event=None):
+        if not self.winfo_exists():
+            return
+        width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
+        fill = self._active_fill if self._hovered and self._state != "disabled" else self._fill
+        fg = self._active_fg if self._hovered and self._state != "disabled" else self._fg
+        if self._state == "disabled":
+            fg = self._disabled_fg
+        inset = self.OUTLINE_WIDTH / 2.0 + 0.5
+        radius = min(float(self._radius), (height - 2*inset) / 2, (width - 2*inset) / 2)
+        left, top, right, bottom = inset, inset, width-inset, height-inset
+        import math
+        points = []
+        for cx, cy, start in ((left+radius, top+radius, 180),
+                              (right-radius, top+radius, 270),
+                              (right-radius, bottom-radius, 0),
+                              (left+radius, bottom-radius, 90)):
+            for step in range(25):
+                angle = math.radians(start + step * 90 / 24)
+                points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+        coords = [value for point in points for value in point]
+        self.delete("all")
+        self.create_polygon(*coords, fill=fill, outline=self._outline,
+                             width=self.OUTLINE_WIDTH, smooth=False,
+                             joinstyle="round", tags="rounded-button")
+        x = width / 2 if self._anchor == "center" else (self._padx if self._anchor == "w" else width-self._padx)
+        self.create_text(x, height / 2, text=self._text, fill=fg, font=self._font_obj,
+                         anchor=self._anchor, tags="rounded-button-text")
+
+    def _on_enter(self, _event=None):
+        self._hovered = True
+        self._redraw()
+
+    def _on_leave(self, _event=None):
+        self._hovered = False
+        self._redraw()
+
+    def _invoke_event(self, _event=None):
+        if self._state != "disabled" and callable(self._command):
+            self._command()
+        return "break"
+
+    def invoke(self):
+        if self._state != "disabled" and callable(self._command):
+            return self._command()
+        return None
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, dict):
+            kwargs = {**cnf, **kwargs}
+            cnf = None
+        canvas_options = {}
+        custom = {"text", "textvariable", "command", "bg", "background", "fg", "foreground",
+                  "activebackground", "activeforeground", "font", "padx", "pady", "radius",
+                  "state", "disabledforeground", "anchor", "outline", "cursor", "selectcolor", "outside"}
+        for key, value in kwargs.items():
+            if key not in custom:
+                canvas_options[key] = value
+            elif key == "text":
+                self._text = str(value)
+            elif key == "textvariable":
+                self._textvariable = value
+                if value is not None:
+                    self._text = str(value.get())
+                    value.trace_add("write", self._refresh_text)
+            elif key == "command":
+                self._command = value
+            elif key in {"bg", "background"}:
+                self._fill = value
+            elif key == "outside":
+                self._outside = value
+                canvas_options["bg"] = value
+            elif key in {"fg", "foreground"}:
+                self._fg = value
+            elif key == "activebackground":
+                self._active_fill = value
+            elif key == "activeforeground":
+                self._active_fg = value
+            elif key == "font":
+                self._font_spec = value
+                self._refresh_font()
+            elif key == "padx":
+                self._padx = int(value)
+            elif key == "pady":
+                self._pady = int(value)
+            elif key == "radius":
+                self._radius = int(value)
+            elif key == "state":
+                self._state = value
+            elif key == "disabledforeground":
+                self._disabled_fg = value
+            elif key == "anchor":
+                self._anchor = value
+            elif key == "outline":
+                self._outline = value
+            elif key == "cursor":
+                canvas_options["cursor"] = value
+            elif key == "selectcolor":
+                pass  # Backwards-compatible option from the former Radiobutton.
+        result = super().configure(cnf, **canvas_options)
+        if getattr(self, "_font_obj", None) is not None:
+            self._redraw()
+        return result
+
+    config = configure
+
+    def cget(self, key):
+        custom_values = {"text": self._text, "bg": self._fill, "background": self._fill,
+                         "fg": self._fg, "foreground": self._fg, "state": self._state,
+                         "font": self._font_spec}
+        return custom_values[key] if key in custom_values else super().cget(key)
+
+
+class CompanionApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.session_helper_diagnostics: list[tuple[Path, Path]] = []
+        self._log_refresh_after_id = None
+        activate_log_session()
+        write_launch_log("Сессия Companion начата")
+        self.private_font_paths, private_family = load_private_fonts(root)
+        self.ui_font_family = private_family or "Georgia"
+        self.root.title(f"{APP_NAME} v{VERSION}")
+        self.root.geometry("996x632")
+        self.root.minsize(820, 560)
+        self.root.configure(bg="#f3f5f8")
+
+        self.target: Optional[tuple[int, int]] = None
+        self.running = False
+        self.closing = False
+        self.stop_event = threading.Event()
+        self.click_count = 0
+
+        self.snapshot: Optional[ClickSnapshot] = None
+        self.last_monitor_check = 0.0
+        self.tappo_running = False
+        self.hotkey_thread: Optional[threading.Thread] = None
+        self.hotkey_thread_id: Optional[int] = None
+        self.hotkey_ready = threading.Event()
+        self.hotkey_registered = False
+        self.auto_chest_thread: Optional[threading.Thread] = None
+
+        self.cdp_stop = threading.Event()
+        self.cdp_thread: Optional[threading.Thread] = None
+        self.cdp_state: Optional[dict] = None
+        self.cdp_logged_in = False
+        self.chest_timers = tappo_cdp.ChestTimerCache()
+        self.cdp_status_var = tk.StringVar(value="Запусти Wuwa Tappo кнопкой в Companion")
+        self.balance_var = tk.StringVar(value="—")
+        self.live_clicks_var = tk.StringVar(value="—")
+        self.synced_clicks_var = tk.StringVar(value="Синхронизировано: — · Списано: —")
+        self.lower_chest_var = tk.StringVar(value="Нет данных")
+        self.upper_chest_var = tk.StringVar(value="Нет данных")
+        self.cdp_updated_var = tk.StringVar(value="Для баланса и таймеров запусти Tappo через Companion")
+        self.launch_tappo_button = None
+        self.select_tappo_button = None
+        self.legacy_cleanup_button = None
+        self.tappo_exe_path: Optional[str] = None
+        self.tappo_process: Optional[subprocess.Popen] = None
+        self.launch_status_path: Optional[Path] = None
+        self.launch_cdp_port: Optional[int] = None
+        self.launch_started_at: Optional[float] = None
+        self.launch_pending = False
+        self.launch_diagnostic_path: Optional[Path] = None
+        self.launch_fallback_trace_path: Optional[Path] = None
+        self.tappo_seen_running = False
+        self.launch_feedback_active = False
+        self.tappo_started_by_companion = False
+        self.last_tappo_process_running = False
+        self.external_tappo_prompted = False
+        self.external_tappo_restart_pending = False
+        self.external_tappo_restart_deadline = 0.0
+
+        self.interval_var = tk.StringVar(value=str(DEFAULT_INTERVAL_MS))
+        self.mode_var = tk.StringVar(value=MODE_BOTH)
+        self.mode_hint_var = tk.StringVar(value="Обе функции работают параллельно. Курсор занят автокликером.")
+        self.active_mode = MODE_BOTH
+        self.mode_buttons = []
+        self.target_var = tk.StringVar(value="Точка не выбрана")
+        self.cdp_port: Optional[int] = None
+        self.target_select_button = None
+        self.target_clear_button = None
+        self.tappo_state_var = tk.StringVar(value="Проверяю Wuwa Tappo…")
+        self.clicks_var = tk.StringVar(value="—")
+        self.profile_var = tk.StringVar(value="Войдите в WuwaTappo")
+        self.updated_var = tk.StringVar(value="Ожидание файла кликов")
+        self.status_var = tk.StringVar(value="AFK-фарм остановлен")
+        self.session_count_var = tk.StringVar(value="Отправлено Companion: 0")
+        self.chest_auto_status_var = tk.StringVar(value="Автосбор сундуков не запущен")
+        self.hotkey_key = "End"
+        self.hotkey_vk = VK_END
+        self.hotkey_modifiers = 0
+        self.hotkey_display_var = tk.StringVar(value="End")
+        self.hotkey_summary_var = tk.StringVar(value="Клавиша End")
+        self.hotkey_var = tk.StringVar(value="End — глобальная остановка AFK-фарма")
+        self.nav_icon_cache: dict[tuple[str, str, str], tk.PhotoImage] = {}
+        self.toolbar_icon_cache: dict[tuple[str, str], tk.PhotoImage] = {}
+        self.require_tappo_var = tk.BooleanVar(value=True)
+        self.autostart_var = tk.BooleanVar(value=False)
+        self.auto_farm_on_start_var = tk.BooleanVar(value=False)
+        self.language_var = tk.StringVar(value="Русский")
+        self.ui_scale = 1.0
+        self._auto_scale_after_id = None
+        self._auto_scale_rebuilding = False
+        self.current_page = "home"
+        self.palette: dict[str, str] = {}
+        self.autostart_command: Optional[str] = None
+        self.auto_farm_start_pending = False
+        self.auto_farm_start_scheduled = False
+
+        self._load_settings()
+        self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
+        self._build_ui()
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(100, self._monitor_tick)
+        # Check GitHub in a background worker; a slow or unavailable network
+        # must never delay opening the main Companion window.
+        self._update_check_started = False
+        self._update_check_thread: Optional[threading.Thread] = None
+        self.root.after(1200, self._start_update_check)
+        self.cdp_thread = threading.Thread(target=self._cdp_monitor_worker,
+                                           name="TappoStateMonitor", daemon=True)
+        self.cdp_thread.start()
+        self._refresh_tappo_launch_controls()
+        if self.auto_farm_on_start_var.get():
+            self.root.after(1800, self._begin_auto_farm_on_start)
+
+    # ------------------------------- UI ------------------------------------
+    # ------------------------------- UI ------------------------------------
+    THEMES = {
+        "Основная белая тема": {
+            "shell": "#8E5E43", "sidebar": "#8E5E43", "body": "#FEF1DC",
+            "header": "#F6E4CC", "panel": "#FBEDD5", "panel_alt": "#FEF6DD",
+            "text": "#8E5E43", "muted": "#8E7B6A", "accent": "#FED291",
+            "accent_edge": "#EBCE9C", "button": "#8E5E43", "button_text": "#FEF1DC",
+            "outline": "#EBCE9C", "track": "#F6E4CC", "good": "#44CE7D",
+            "warning": "#D6A36E", "error": "#DE586C", "info": "#0026FF",
+            "entry": "#FEF1DC", "shadow": "#8E7B6A",
+        },
+    }
+
+    def _ui_font(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
+        return (getattr(self, "ui_font_family", "Georgia"),
+                max(7, int(size * getattr(self, "ui_scale", 1.0))), weight)
+
+    def _theme_asset_key(self) -> str:
+        """The interface is fixed to the single supported light appearance."""
+        return "white"
+
+    def _nav_icon(self, page: str, active: bool) -> tk.PhotoImage:
+        state = "active" if active else "inactive"
+        key = (self._theme_asset_key(), page, state)
+        if key not in self.nav_icon_cache:
+            theme, name, selected = key
+            path = app_resource_path(f"assets/nav_icons/{name}_{theme}_{selected}.png")
+            self.nav_icon_cache[key] = tk.PhotoImage(file=str(path))
+        return self.nav_icon_cache[key]
+
+    def _toolbar_icon(self, name: str) -> tk.PhotoImage:
+        key = (self._theme_asset_key(), name)
+        if key not in self.toolbar_icon_cache:
+            path = app_resource_path(f"assets/ui_icons/{name}_{key[0]}.png")
+            self.toolbar_icon_cache[key] = tk.PhotoImage(file=str(path))
+        return self.toolbar_icon_cache[key]
+
+    def _palette(self) -> dict[str, str]:
+        return self.THEMES["Основная белая тема"]
+
+    def _configure_ttk_styles(self) -> None:
+        """Apply the fixed light palette to native ttk controls such as Combobox."""
+        p = self.palette
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TCombobox", fieldbackground=p["panel_alt"],
+                        background=p["panel_alt"], foreground=p["text"],
+                        selectbackground=p["accent"], selectforeground=p["button"],
+                        arrowcolor=p["button"], bordercolor=p["panel_alt"],
+                        lightcolor=p["panel_alt"], darkcolor=p["panel_alt"],
+                        borderwidth=0, relief="flat", padding=(7, 5),
+                        font=self._ui_font(10))
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", p["panel_alt"]), ("disabled", p["panel"])],
+                  foreground=[("readonly", p["text"]), ("disabled", p["muted"])],
+                  selectbackground=[("readonly", p["panel_alt"])],
+                  selectforeground=[("readonly", p["text"])])
+        style.configure("Vertical.TScrollbar", background=p["track"],
+                        troughcolor=p["body"], bordercolor=p["body"],
+                        arrowcolor=p["text"], lightcolor=p["track"],
+                        darkcolor=p["track"])
+
+    def _build_ui(self) -> None:
+        """Build the four connected pages using the supplied Wuwa Tappo design language."""
+        self.palette = self._palette()
+        p = self.palette
+        self._configure_ttk_styles()
+        scale = getattr(self, "ui_scale", 1.0)
+        self.root.title(f"{APP_NAME} v{VERSION}")
+        # Apply the requested initial size once only. Scale rebuilds must
+        # preserve any size and position chosen by the user afterwards.
+        if not getattr(self, "_initial_geometry_applied", False):
+            # Match the compact Figma window frame (996×632 px). Long pages
+            # remain scrollable; users can still resize the window manually.
+            self.root.geometry("996x632")
+            self.root.minsize(820, 560)
+            self.root.resizable(True, True)
+            self._initial_geometry_applied = True
+        self.root.configure(bg=p["shell"])
+        for child in self.root.winfo_children():
+            child.destroy()
+
+        # Thin dark rim and two-column shell follow the provided Figma frame.
+        rim = tk.Frame(self.root, bg=p["shell"], bd=0)
+        rim.pack(fill="both", expand=True, padx=2, pady=2)
+        shell = tk.Frame(rim, bg=p["body"], bd=0)
+        shell.pack(fill="both", expand=True, padx=2, pady=2)
+        sidebar = tk.Frame(shell, bg=p["sidebar"], width=max(170, int(212 * scale)))
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        main = tk.Frame(shell, bg=p["body"], bd=0)
+        main.pack(side="left", fill="both", expand=True)
+
+        self._build_sidebar(sidebar)
+        self._build_topbar(main)
+
+        # Status variables remain attached for the monitor worker, while the
+        # supplied mockup keeps the title bar free of an extra status strip.
+        self.monitor_dot = tk.Label(main, text="●", bg=p["header"], fg=p["warning"],
+                                    font=("Segoe UI Symbol", max(9, int(11 * scale))))
+        self.tappo_state_label = tk.Label(main, textvariable=self.tappo_state_var,
+                                          bg=p["header"], fg=p["text"], font=self._ui_font(9, "bold"))
+        self.cdp_status_inline = tk.Label(main, textvariable=self.cdp_status_var,
+                                          bg=p["header"], fg=p["muted"], font=self._ui_font(8))
+
+        # The rounded page card and its scrollbar are siblings. The rail sits
+        # outside the card, matching the source SVG rather than consuming page width.
+        content_area = tk.Frame(main, bg=p["body"], bd=0, highlightthickness=0)
+        content_area.pack(fill="both", expand=True, padx=(int(24 * scale), int(9 * scale)),
+                          pady=(int(24 * scale), int(15 * scale)))
+        content_shell = RoundedFrame(
+            content_area, fill=p["body"], outside=p["body"], outline=p["panel"],
+            radius=int(38 * scale), padx=int(3 * scale), pady=int(3 * scale),
+            border_width=UI_OUTLINE_WIDTH,
+        )
+        content_shell.pack(side="left", fill="both", expand=True)
+        content_scrollbar = tk.Scrollbar(
+            content_area, orient="vertical", command=lambda *args: self.content_canvas.yview(*args),
+            width=max(6, int(7 * scale)), bg=p["track"], troughcolor=p["body"],
+            activebackground=p["accent_edge"], highlightthickness=0, bd=0,
+        )
+        content_scrollbar.pack(side="right", fill="y", padx=(int(8 * scale), 0))
+        scroll_host = tk.Frame(content_shell, bg=p["body"])
+        scroll_host.pack(fill="both", expand=True)
+        self.content_canvas = tk.Canvas(scroll_host, bg=p["body"], highlightthickness=0, bd=0)
+        self.content_canvas.configure(yscrollcommand=content_scrollbar.set)
+        self.content_canvas.pack(fill="both", expand=True)
+        self.page_stack = tk.Frame(self.content_canvas, bg=p["body"])
+        self.content_window = self.content_canvas.create_window((0, 0), window=self.page_stack, anchor="nw")
+        self.page_stack.bind("<Configure>", lambda _e: self.content_canvas.configure(
+            scrollregion=self.content_canvas.bbox("all")))
+        self.content_canvas.bind("<Configure>", lambda e: self.content_canvas.itemconfigure(
+            self.content_window, width=e.width))
+        self.root.bind_all("<MouseWheel>", self._on_content_wheel)
+
+        # Build each page once. Hidden pages retain live widget references for worker callbacks.
+        self.pages: dict[str, tk.Frame] = {}
+        for name, builder in (
+            ("home", self._build_home_page),
+            ("auto", self._build_auto_page),
+            ("settings", self._build_settings_page),
+            ("logs", self._build_logs_page),
+        ):
+            page = tk.Frame(self.page_stack, bg=p["body"], padx=0, pady=int(6 * scale))
+            builder(page)
+            self.pages[name] = page
+
+        self._build_action_footer(main)
+        self._show_page(getattr(self, "current_page", "home"))
+        self._update_target_controls()
+        self._on_mode_change()
+        self._refresh_tappo_launch_controls()
+
+    def _panel(self, parent, *, bg: Optional[str] = None, padx: int = 15, pady: int = 12,
+               outside: Optional[str] = None, radius: int = 23) -> tk.Frame:
+        p = self.palette
+        scale = self.ui_scale
+        surface = bg or p["panel"]
+        return RoundedFrame(parent, fill=surface, outside=outside or p["body"],
+                            outline=p["outline"], radius=max(10, int(radius * scale)),
+                            padx=int(padx * scale), pady=int(pady * scale),
+                            border_width=UI_OUTLINE_WIDTH)
+
+    def _section_heading(self, parent, title: str, detail: Optional[str] = None,
+                         bottom_pad: int = 9) -> tk.Frame:
+        p = self.palette
+        row = tk.Frame(parent, bg=p["body"])
+        row.pack(fill="x", padx=(int(21 * self.ui_scale), int(23 * self.ui_scale)),
+                 pady=(0, int(bottom_pad * self.ui_scale)))
+        tk.Label(row, text=title, bg=p["body"], fg=p["text"],
+                 font=self._ui_font(24, "normal")).pack(side="left", anchor="w")
+        if detail:
+            tk.Label(row, text=detail, bg=p["body"], fg=p["muted"],
+                     font=self._ui_font(9)).pack(side="right", anchor="e", padx=(8, 0))
+        return row
+
+    def _value_card(self, parent, title: str, variable: tk.StringVar, *, large: bool = True,
+                    width: Optional[int] = None) -> tk.Frame:
+        p = self.palette
+        card = self._panel(parent, bg=p["panel_alt"], outside=p["panel"],
+                           padx=13, pady=10, radius=17)
+        if width:
+            card.configure(width=int(width * self.ui_scale))
+        card.pack(side="left", fill="both", expand=True, padx=(0, int(8 * self.ui_scale)))
+        tk.Label(card, text=title, bg=p["panel_alt"], fg=p["text"],
+                 font=self._ui_font(13)).pack(anchor="w")
+        value_label = tk.Label(card, textvariable=variable, bg=p["panel_alt"], fg=p["button"],
+                               font=self._ui_font(22 if large else 14, "bold"),
+                               justify="left", anchor="w", wraplength=360)
+        value_label.pack(anchor="w", fill="x", pady=(7, 0))
+        self._bind_responsive_wrap(value_label, max_width=360, horizontal_inset=28)
+        return card
+
+    def _bind_responsive_card_row(self, parent, cards, *, base_threshold: int = 720,
+                                  gap: int = 8) -> None:
+        """Stack cards on narrow content areas and place them in columns when wide."""
+        cards = tuple(cards)
+        if not cards:
+            return
+
+        def apply(width: Optional[int] = None) -> None:
+            try:
+                available = int(width if width is not None else parent.winfo_width())
+                narrow = available < int(base_threshold * self.ui_scale)
+                scaled_gap = max(3, int(gap * self.ui_scale))
+                for index, card in enumerate(cards):
+                    if narrow:
+                        card.pack_configure(
+                            side="top", fill="x", expand=False,
+                            padx=(0, 0),
+                            pady=(0, scaled_gap if index < len(cards) - 1 else 0),
+                        )
+                    else:
+                        card.pack_configure(
+                            side="left", fill="both", expand=True,
+                            padx=(0, scaled_gap), pady=(0, 0),
+                        )
+            except tk.TclError:
+                return
+
+        parent.bind("<Configure>", lambda event: apply(event.width), add="+")
+        parent.after_idle(apply)
+
+    def _bind_responsive_wrap(self, label: tk.Label, *, max_width: int = 690,
+                              horizontal_inset: int = 28) -> None:
+        """Keep explanatory labels inside their current card instead of overflowing it."""
+        parent = label.master
+
+        def apply(width: Optional[int] = None) -> None:
+            try:
+                available = int(width if width is not None else parent.winfo_width())
+                available -= int(horizontal_inset * self.ui_scale)
+                label.configure(wraplength=max(110, min(
+                    int(max_width * self.ui_scale), available
+                )))
+            except tk.TclError:
+                return
+
+        parent.bind("<Configure>", lambda event: apply(event.width), add="+")
+        parent.after_idle(apply)
+
+    def _label(self, parent, text: str, *, bg: Optional[str] = None, fg: Optional[str] = None,
+               size: int = 10, weight: str = "normal", **kwargs):
+        return tk.Label(parent, text=text, bg=bg or self.palette["panel"],
+                        fg=fg or self.palette["text"], font=self._ui_font(size, weight), **kwargs)
+
+    def _build_sidebar(self, parent: tk.Frame) -> None:
+        p = self.palette
+        scale = self.ui_scale
+        logo_holder = tk.Frame(parent, bg=p["sidebar"], height=int(156 * scale))
+        logo_holder.pack(fill="x")
+        logo_holder.pack_propagate(False)
+        logo_path = app_resource_path("assets/WuwaTappoLogo.png")
+        try:
+            logo = tk.PhotoImage(file=str(logo_path))
+            # Source image is 756x408; subsample 4 reproduces the 189x102 Figma logo.
+            if logo.width() > 250:
+                logo = logo.subsample(4, 4)
+            self.logo_image = logo
+            tk.Label(logo_holder, image=self.logo_image, bg=p["sidebar"], bd=0).pack(
+                anchor="center", pady=(int(5 * scale), 0))
+            tk.Label(logo_holder, text="Companion", bg=p["sidebar"], fg=p["button_text"],
+                     font=self._ui_font(13, "bold")).pack(anchor="center", pady=(0, int(3 * scale)))
+        except Exception:
+            tk.Label(logo_holder, text="Wuwa\nTappo\nCompanion", bg=p["sidebar"], fg=p["accent"],
+                     font=self._ui_font(20, "bold"), justify="center").pack(pady=15)
+
+        nav = tk.Frame(parent, bg=p["sidebar"])
+        nav.pack(fill="x", pady=int(10 * scale))
+        self.nav_buttons: dict[str, tk.Button] = {}
+        entries = (
+            ("home", "Главная"),
+            ("auto", "Авто"),
+            ("settings", "Настройки"),
+            ("logs", "Логи"),
+        )
+        for page, label in entries:
+            btn = tk.Button(
+                nav, text=label, image=self._nav_icon(page, False), compound="left",
+                anchor="w", command=lambda p=page: self._show_page(p),
+                bg=p["sidebar"], fg=p["button_text"], activebackground=p["sidebar"],
+                activeforeground=p["button_text"], relief="flat", bd=0, highlightthickness=0,
+                padx=int(18 * scale), pady=int(11 * scale), cursor="hand2",
+                font=self._ui_font(14),
+            )
+            btn.pack(fill="x", padx=int(5 * scale), pady=(int(2 * scale), int(29 * scale)))
+            self.nav_buttons[page] = btn
+        tk.Frame(parent, bg=p["sidebar"]).pack(fill="both", expand=True)
+        tk.Label(parent, text=f"v{VERSION}", bg=p["sidebar"], fg=p["accent"],
+                 font=self._ui_font(9)).pack(side="bottom", anchor="w", padx=18, pady=14)
+
+    def _build_topbar(self, parent: tk.Frame) -> None:
+        p = self.palette
+        scale = self.ui_scale
+        bar = tk.Frame(parent, bg=p["header"], height=int(108 * scale))
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        left = tk.Frame(bar, bg=p["header"])
+        left.pack(side="left", padx=int(18 * scale), pady=int(11 * scale))
+        tk.Label(left, text=f"Автомасштаб · {round(self.ui_scale * 100)}%  (85–125%)",
+                 bg=p["header"], fg=p["muted"], font=self._ui_font(9)).pack(anchor="w")
+        controls = tk.Frame(bar, bg=p["header"])
+        controls.pack(side="right", padx=int(21 * scale), pady=int(15 * scale))
+        # The three supplied window icons are real window controls: minimize,
+        # maximize/restore, and close. The middle control must never toggle
+        # always-on-top; that was the old and misleading behavior.
+        self._header_button(controls, "—", self.root.iconify, width=58)
+        self._header_button(controls, "◇", self._toggle_maximize, width=58)
+        self._header_button(controls, "✕", self.close, width=58)
+
+    def _header_button(self, parent, text, command, width=44):
+        p = self.palette
+        diameter = max(32, int(width * self.ui_scale))
+        icon_key = {"+": "plus", "−": "minus", "—": "minimize",
+                    "◇": "maximize", "✕": "close"}.get(text)
+        canvas = tk.Canvas(parent, width=diameter, height=diameter, bg=p["header"],
+                           bd=0, highlightthickness=0, cursor="hand2", takefocus=True)
+        if icon_key:
+            image = self._toolbar_icon(icon_key)
+            if image.width() < diameter:
+                factor = max(1, int(round(diameter / image.width() * 4)))
+                image = image.zoom(factor, factor).subsample(4, 4)
+            canvas.create_image(diameter / 2, diameter / 2, image=image)
+            canvas._icon_ref = image
+        canvas.bind("<Button-1>", lambda _event: command())
+        canvas.bind("<Key-Return>", lambda _event: command())
+        canvas.bind("<Key-space>", lambda _event: command())
+        canvas.pack(side="left", padx=int(10 * self.ui_scale))
+        return canvas
+
+    def _build_home_page(self, page: tk.Frame) -> None:
+        p = self.palette
+        scale = self.ui_scale
+        self._section_heading(page, "Главная", "Обзор состояния и статистики")
+
+        clicks_panel = self._panel(page, padx=15, pady=12)
+        clicks_panel.pack(fill="x", pady=(0, int(12 * scale)))
+        row = tk.Frame(clicks_panel, bg=p["panel"])
+        row.pack(fill="x")
+        left = self._value_card(row, "Клики", self.clicks_var)
+        right = self._value_card(row, "Никнейм", self.profile_var, large=False)
+        self._bind_responsive_card_row(row, (left, right), base_threshold=720)
+        updated_label = tk.Label(clicks_panel, textvariable=self.updated_var, bg=p["panel"], fg=p["muted"],
+                 font=self._ui_font(9))
+        updated_label.pack(anchor="w", pady=(8, 0))
+        self._bind_responsive_wrap(updated_label, max_width=690)
+
+        live = self._panel(page, padx=15, pady=13)
+        live.pack(fill="x", pady=(0, int(12 * scale)))
+        tk.Label(live, text="Баланс и сундуки", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(20)).pack(anchor="w", pady=(0, 8))
+        first = tk.Frame(live, bg=p["panel"])
+        first.pack(fill="x")
+        first_cards = (
+            self._value_card(first, "Баланс", self.balance_var),
+            self._value_card(first, "Клики в Tappo", self.live_clicks_var),
+        )
+        self._bind_responsive_card_row(first, first_cards, base_threshold=720)
+        synced_label = tk.Label(live, textvariable=self.synced_clicks_var, bg=p["panel"], fg=p["muted"],
+                                font=self._ui_font(9))
+        synced_label.pack(anchor="w", pady=(6, 9))
+        self._bind_responsive_wrap(synced_label, max_width=690)
+        second = tk.Frame(live, bg=p["panel"])
+        second.pack(fill="x")
+        second_cards = (
+            self._value_card(second, "Верхний сундук", self.upper_chest_var, large=False),
+            self._value_card(second, "Нижний сундук", self.lower_chest_var, large=False),
+        )
+        self._bind_responsive_card_row(second, second_cards, base_threshold=720)
+        cdp_updated_label = tk.Label(live, textvariable=self.cdp_updated_var, bg=p["panel"], fg=p["muted"],
+                                     font=self._ui_font(9))
+        cdp_updated_label.pack(anchor="w", pady=(8, 0))
+        self._bind_responsive_wrap(cdp_updated_label, max_width=690)
+
+        launch = self._panel(page, padx=15, pady=13)
+        launch.pack(fill="x", pady=(0, int(14 * scale)))
+        tk.Label(launch, text="Подключение к оригинальному Tappo", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(18)).pack(anchor="w")
+        launch_row = tk.Frame(launch, bg=p["panel"])
+        launch_row.pack(fill="x", pady=(10, 5))
+        self.launch_tappo_button = RoundedButton(
+            launch_row, text="Запустить Wuwa Tappo", command=self.launch_tappo,
+            bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel"],
+            outline=p["accent_edge"], radius=12,
+            padx=int(14 * scale), pady=int(9 * scale), font=self._ui_font(10, "bold"), cursor="hand2")
+        self.launch_tappo_button.pack(side="left", fill="x", expand=True)
+        self.select_tappo_button = RoundedButton(
+            launch_row, text="Выбрать файл…", command=self.choose_tappo_executable,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            padx=int(11 * scale), pady=int(9 * scale), font=self._ui_font(9), cursor="hand2")
+        self.select_tappo_button.pack(side="left", padx=(int(8 * scale), 0))
+        self.legacy_cleanup_button = RoundedButton(
+            launch_row, text="Проверить зависшую запись CDP", command=self.cleanup_legacy_cdp_setup,
+            bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            padx=int(8 * scale), pady=int(9 * scale), font=self._ui_font(8), cursor="hand2")
+        launch_hint = tk.Label(
+            launch, text="Для баланса и таймеров запускай Tappo этой кнопкой. Windows может запросить UAC.",
+            bg=p["panel"], fg=p["muted"], font=self._ui_font(9), wraplength=690,
+            justify="left", anchor="w")
+        launch_hint.pack(anchor="w", fill="x", pady=(5, 0))
+        self._bind_responsive_wrap(launch_hint, max_width=690)
+        cdp_hint = tk.Label(
+            launch, text="CDP работает локально, но без отдельной фильтрации другие программы на этом компьютере потенциально могут обратиться к его порту.",
+            bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=690,
+            justify="left", anchor="w")
+        cdp_hint.pack(anchor="w", fill="x", pady=(3, 0))
+        self._bind_responsive_wrap(cdp_hint, max_width=690)
+        cdp_status_label = tk.Label(
+            launch, textvariable=self.cdp_status_var, bg=p["panel"], fg=p["text"],
+            font=self._ui_font(9, "bold"), wraplength=690, justify="left", anchor="w")
+        cdp_status_label.pack(anchor="w", fill="x", pady=(8, 0))
+        self._bind_responsive_wrap(cdp_status_label, max_width=690)
+
+    def _build_auto_page(self, page: tk.Frame) -> None:
+        p = self.palette
+        scale = self.ui_scale
+        self._section_heading(page, "Авто", "Управление автофармом и автокликером", bottom_pad=3)
+        intro = self._panel(page, padx=15, pady=12)
+        intro.pack(fill="x", pady=(0, int(12 * scale)))
+        intro_label = tk.Label(
+            intro, text="Выбери, какие задачи Companion должен выполнять. Режим можно менять перед каждым запуском.",
+            bg=p["panel"], fg=p["text"], font=self._ui_font(11), wraplength=660,
+            justify="left", anchor="w")
+        intro_label.pack(anchor="w", fill="x")
+        self._bind_responsive_wrap(intro_label, max_width=660)
+        modes = self._panel(page, padx=13, pady=12)
+        modes.pack(fill="x", pady=(0, int(12 * scale)))
+        tk.Label(modes, text="Режим работы", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(17)).pack(anchor="w", pady=(0, 8))
+        mode_options = (
+            (MODE_BOTH, "Автофарм + автокликер", "Сундуки и клики одновременно", "Обе задачи работают вместе"),
+            (MODE_FARM_ONLY, "Только автофарм", "Сбор сундуков без движения курсора", "Курсор остаётся свободен"),
+            (MODE_CLICKER_ONLY, "Только автокликер", "Накопление кликов без открытия сундуков", "Сундуки не открываются"),
+        )
+        self.mode_buttons = []
+        self.mode_card_frames = {}
+        mode_grid = tk.Frame(modes, bg=p["panel"])
+        mode_grid.pack(fill="x", padx=int(28 * scale))
+        mode_columns = []
+        for value, title, description, detail in mode_options:
+            column = tk.Frame(mode_grid, bg=p["panel"], padx=int(4 * scale))
+            column.pack(side="left", fill="both", expand=True)
+            mode_columns.append(column)
+            pill_fill = p["accent"] if value == self.mode_var.get() else p["panel_alt"]
+            pill = RoundedButton(
+                column, text=title,
+                command=lambda selected=value: (self.mode_var.set(selected), self._on_mode_change()),
+                bg=pill_fill, fg=p["button"] if value == self.mode_var.get() else p["text"],
+                outside=p["panel"], activebackground=p["accent_edge"], activeforeground=p["button"],
+                font=self._ui_font(9, "bold"), padx=int(8 * scale), pady=int(9 * scale),
+                radius=max(12, int(15 * scale)), outline=p["outline"])
+            pill.pack(fill="x", pady=(0, int(7 * scale)))
+            radio = pill
+            detail_card = RoundedFrame(column, fill=p["panel_alt"], outside=p["panel"],
+                                       outline=p["outline"], radius=max(12, int(17 * scale)),
+                                       padx=int(9 * scale), pady=int(11 * scale))
+            detail_card.pack(fill="both", expand=True)
+            tk.Label(detail_card, text=description, bg=p["panel_alt"], fg=p["text"],
+                     font=self._ui_font(9), wraplength=int(195 * scale), justify="center").pack(
+                         fill="x", expand=True)
+            tk.Label(detail_card, text=detail, bg=p["panel_alt"], fg=p["muted"],
+                     font=self._ui_font(8), wraplength=int(195 * scale), justify="center").pack(
+                         fill="x", pady=(6, 0))
+            self.mode_buttons.append(radio)
+            self.mode_card_frames[value] = (pill, detail_card, radio)
+        self._bind_responsive_card_row(mode_grid, mode_columns, base_threshold=930, gap=9)
+        mode_hint_label = tk.Label(modes, textvariable=self.mode_hint_var, bg=p["panel"], fg=p["muted"],
+                                   font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
+        mode_hint_label.pack(anchor="w", fill="x", pady=(8, 0))
+        self._bind_responsive_wrap(mode_hint_label, max_width=690)
+
+        controls = self._panel(page, padx=15, pady=13)
+        controls.pack(fill="x", pady=(0, int(12 * scale)))
+        tk.Label(controls, text="Точка и интервал", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(17)).pack(anchor="w", pady=(0, 9))
+        target_area = tk.Frame(controls, bg=p["panel"])
+        target_area.pack(fill="x", pady=(0, 8))
+        target_left = RoundedFrame(target_area, fill=p["panel_alt"], outside=p["panel"],
+                                   outline=p["outline"], radius=11, padx=10, pady=8)
+        target_left.pack(side="left", fill="both", expand=True, padx=(0, 7))
+        tk.Label(target_left, text="Точка", bg=p["panel_alt"], fg=p["text"],
+                 font=self._ui_font(10)).pack(anchor="w")
+        target_entry_shell = RoundedFrame(target_left, fill=p["entry"], outside=p["panel_alt"],
+                                          outline=p["outline"], radius=9, padx=4, pady=2)
+        target_entry_shell.pack(fill="x", pady=(6, 0))
+        target_entry = tk.Entry(target_entry_shell, textvariable=self.target_var, state="readonly",
+                                readonlybackground=p["entry"], fg=p["text"], relief="flat",
+                                font=self._ui_font(9), bd=0, highlightthickness=0)
+        target_entry.pack(fill="x", ipady=4)
+        target_actions = tk.Frame(target_area, bg=p["panel"])
+        target_actions.pack(side="right", fill="y")
+        self.target_select_button = RoundedButton(
+            target_actions, text="Выбрать", command=self.choose_target,
+            bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel"], outline=p["accent_edge"], radius=12,
+            font=self._ui_font(9, "bold"), padx=10, pady=7, cursor="hand2")
+        self.target_select_button.pack(fill="x", pady=(0, 5))
+        self.target_clear_button = RoundedButton(
+            target_actions, text="Сбросить", command=self.clear_target,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            font=self._ui_font(9), padx=10, pady=7, cursor="hand2")
+        self.target_clear_button.pack(fill="x")
+
+        interval_row = tk.Frame(controls, bg=p["panel"])
+        interval_row.pack(fill="x")
+        interval_box = RoundedFrame(interval_row, fill=p["panel_alt"], outside=p["panel"],
+                                    outline=p["outline"], radius=11, padx=10, pady=8)
+        interval_box.pack(side="left", fill="both", expand=True, padx=(0, 7))
+        tk.Label(interval_box, text="Интервал (мс)", bg=p["panel_alt"], fg=p["text"],
+                 font=self._ui_font(10)).pack(anchor="w")
+        interval_entry_shell = RoundedFrame(interval_box, fill=p["entry"], outside=p["panel_alt"],
+                                            outline=p["outline"], radius=9, padx=3, pady=2)
+        interval_entry_shell.pack(anchor="w", pady=(6, 0))
+        self.interval_spin = tk.Spinbox(
+            interval_entry_shell, from_=MIN_INTERVAL_MS, to=MAX_INTERVAL_MS, increment=10,
+            textvariable=self.interval_var, width=10, justify="center", relief="flat", bd=0,
+            bg=p["entry"], fg=p["text"], buttonbackground=p["accent"],
+            font=self._ui_font(11), highlightthickness=0)
+        self.interval_spin.pack(anchor="w", ipady=3)
+        tk.Label(interval_box, text="100 мс ≈ 10 кликов/с", bg=p["panel_alt"], fg=p["muted"],
+                 font=self._ui_font(8)).pack(anchor="w", pady=(4, 0))
+        info = RoundedFrame(interval_row, fill=p["panel_alt"], outside=p["panel"],
+                            outline=p["outline"], radius=11, padx=10, pady=8)
+        info.pack(side="left", fill="both", expand=True)
+        tk.Label(info, text="Глобальная остановка", bg=p["panel_alt"], fg=p["text"],
+                 font=self._ui_font(10)).pack(anchor="w")
+        tk.Label(info, textvariable=self.hotkey_summary_var, bg=p["panel_alt"], fg=p["button"],
+                 font=self._ui_font(13, "bold")).pack(anchor="w", pady=(7, 0))
+
+        state = self._panel(page, padx=15, pady=12)
+        state.pack(fill="x", pady=(0, int(10 * scale)))
+        tk.Label(state, text="Состояние", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(16)).pack(anchor="w")
+        tk.Label(state, textvariable=self.status_var, bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(10, "bold")).pack(anchor="w", pady=(8, 2))
+        tk.Label(state, textvariable=self.session_count_var, bg=p["panel"], fg=p["muted"],
+                 font=self._ui_font(9)).pack(anchor="w")
+        state_chest_label = tk.Label(
+            state, textvariable=self.chest_auto_status_var, bg=p["panel"], fg=p["muted"],
+            font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
+        state_chest_label.pack(anchor="w", fill="x", pady=(5, 0))
+        self._bind_responsive_wrap(state_chest_label, max_width=690)
+        state_help_label = tk.Label(
+            state, text="Автофарм не двигает курсор. Автокликер использует выбранную точку или CDP; активное окно Tappo не требуется.",
+            bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=690,
+            justify="left", anchor="w")
+        state_help_label.pack(anchor="w", fill="x", pady=(7, 0))
+        self._bind_responsive_wrap(state_help_label, max_width=690)
+
+    def _setting_row(self, parent, title: str, description: str = "",
+                     right_control_width: int = 115) -> tk.Frame:
+        p = self.palette
+        row = RoundedFrame(parent, fill=p["panel_alt"], outside=p["body"],
+                           outline=p["outline"], radius=max(18, int(24 * self.ui_scale)),
+                           padx=int(13 * self.ui_scale), pady=int(3 * self.ui_scale),
+                           border_width=UI_OUTLINE_WIDTH)
+        row.pack(fill="x", pady=int(1 * self.ui_scale))
+        text_box = tk.Frame(row, bg=p["panel_alt"])
+        text_box.pack(side="left", fill="both", expand=True,
+                      padx=(int(34 * self.ui_scale), int(14 * self.ui_scale)))
+        title_label = tk.Label(text_box, text=title, bg=p["panel_alt"], fg=p["text"],
+                               font=self._ui_font(12), justify="left", anchor="w")
+        title_label.pack(anchor="w", fill="x")
+        description_label = None
+        if description:
+            description_label = tk.Label(text_box, text=description, bg=p["panel_alt"], fg=p["muted"],
+                                         font=self._ui_font(8), wraplength=620,
+                                         justify="left", anchor="w")
+            description_label.pack(anchor="w", fill="x", pady=(2, 0))
+        def update_wrap(event):
+            available = max(160, event.width - int((right_control_width + 48) * self.ui_scale))
+            title_label.configure(wraplength=available)
+            if description_label is not None:
+                description_label.configure(wraplength=available)
+        row.bind("<Configure>", update_wrap, add="+")
+        return row
+
+    def _make_switch(self, parent, variable: tk.BooleanVar, command) -> tk.Canvas:
+        """Use the original switch silhouettes for the fixed light appearance."""
+        theme_key = self._theme_asset_key()
+        if not hasattr(self, "_switch_images_cache"):
+            self._switch_images_cache = {}
+        if theme_key not in self._switch_images_cache:
+            inactive_path = app_resource_path(f"assets/switches/{theme_key}_inactive.png")
+            active_path = app_resource_path(f"assets/switches/{theme_key}_active.png")
+            if not inactive_path.is_file() or not active_path.is_file():
+                inactive_path = app_resource_path("assets/InactiveButton.png")
+                active_path = app_resource_path("assets/ActiveButton.png")
+            inactive = tk.PhotoImage(file=str(inactive_path))
+            active = tk.PhotoImage(file=str(active_path))
+            # The supplied PNGs are 220×112 (2× export of the 110×56 switch).
+            # Render at their exact half-size: do not stretch or crop the pill.
+            self._switch_images_cache[theme_key] = (
+                inactive.subsample(2, 2),
+                active.subsample(2, 2),
+            )
+        inactive_image, active_image = self._switch_images_cache[theme_key]
+        button = tk.Canvas(parent, width=110, height=56, bg=self.palette["panel_alt"],
+                           bd=0, highlightthickness=0, cursor="hand2", takefocus=True)
+        image_item = button.create_image(0, 0, anchor="nw", image=active_image if variable.get() else inactive_image)
+        # The supplied switch artwork has no state text. Put an explicit label
+        # on top so the setting is understandable without guessing from color.
+        switch_text_color = self.palette["button_text"]
+        text_item = button.create_text(
+            55, 28, text=switch_state_label(variable.get()),
+            fill=switch_text_color, font=self._ui_font(10, "bold"),
+            anchor="center",
+        )
+        button.images = (inactive_image, active_image)
+        def refresh(*_):
+            enabled = bool(variable.get())
+            chosen = active_image if enabled else inactive_image
+            try:
+                button.itemconfigure(image_item, image=chosen)
+                button.itemconfigure(text_item, text=switch_state_label(enabled),
+                                     font=self._ui_font(10, "bold"))
+            except tk.TclError:
+                pass
+        def toggle(_event=None):
+            variable.set(not bool(variable.get()))
+            command()
+            return "break"
+        trace_id = variable.trace_add("write", refresh)
+        def release_trace(event):
+            if event.widget is button:
+                try:
+                    variable.trace_remove("write", trace_id)
+                except (tk.TclError, AttributeError):
+                    pass
+        button.bind("<Destroy>", release_trace, add="+")
+        button.bind("<Button-1>", toggle)
+        button.bind("<Key-Return>", toggle)
+        button.bind("<Key-space>", toggle)
+        button.bind("<FocusIn>", lambda _event: button.configure(highlightthickness=1,
+                                                                      highlightbackground=self.palette["accent_edge"]))
+        button.bind("<FocusOut>", lambda _event: button.configure(highlightthickness=0))
+        return button
+
+    def _build_settings_page(self, page: tk.Frame) -> None:
+        p = self.palette
+        self._section_heading(page, "Настройки", "Параметры Companion", bottom_pad=18)
+
+        hotkey = self._setting_row(
+            page, "Горячая клавиша остановки фарма",
+            "Выбери клавишу или сочетание Ctrl/Alt/Shift. «По умолчанию» возвращает End.",
+            right_control_width=205,
+        )
+        hotkey_actions = tk.Frame(hotkey, bg=p["panel_alt"])
+        hotkey_actions.pack(side="right", padx=(8, 0))
+        self.hotkey_reset_button = RoundedButton(
+            hotkey_actions, text="По умолчанию", command=self._reset_hotkey,
+            bg=p["panel"], fg=p["text"], activebackground=p["accent"], outside=p["panel_alt"],
+            outline=p["outline"], radius=12, padx=9, pady=7, cursor="hand2",
+            font=self._ui_font(8, "bold"))
+        self.hotkey_reset_button.pack(side="left", padx=(0, 6))
+        self.hotkey_button = RoundedButton(
+            hotkey_actions, textvariable=self.hotkey_display_var, command=self._choose_hotkey,
+            bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel_alt"],
+            outline=p["outline"], radius=12, padx=16, pady=7, cursor="hand2",
+            font=self._ui_font(10, "bold"))
+        self.hotkey_button.pack(side="left")
+
+        scale_row = self._setting_row(
+            page, "Автомасштаб интерфейса",
+            "Размер элементов автоматически подстраивается под окно в диапазоне 85–125%.",
+            right_control_width=92,
+        )
+        self.auto_scale_value_label = tk.Label(
+            scale_row, text=f"{round(self.ui_scale * 100)}%",
+            bg=p["panel_alt"], fg=p["button"], font=self._ui_font(11, "bold"),
+        )
+        self.auto_scale_value_label.pack(side="right", padx=(8, 5))
+
+        row = self._setting_row(page, "Запускать Companion вместе с Windows",
+                                "Добавляет Companion в Автозагрузку Windows.")
+        self.autostart_check = self._make_switch(row, self.autostart_var, self._on_autostart_change)
+        self.autostart_check.pack(side="right", padx=(0, 2))
+
+        row = self._setting_row(page, "Автоматически запускать выбранный режим",
+                                "После авторизации в Tappo включит последний выбранный режим.")
+        self.auto_farm_switch = self._make_switch(row, self.auto_farm_on_start_var,
+                                                   self._on_auto_farm_start_change)
+        self.auto_farm_switch.pack(side="right", padx=(0, 2))
+
+        language = self._setting_row(page, "Язык интерфейса", "Сейчас доступен русский язык.")
+        language_combo_shell = RoundedFrame(language, fill=p["panel_alt"], outside=p["panel_alt"],
+                                            outline=p["outline"], radius=10, padx=3, pady=2)
+        language_combo_shell.pack(side="right", padx=(8, 2))
+        self.language_combo = ttk.Combobox(language_combo_shell, textvariable=self.language_var,
+                                           values=("Русский",), state="readonly", width=14)
+        self.language_combo.pack(fill="x")
+        self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
+
+        tappo = self._setting_row(page, "Путь к WuwaTappo.exe",
+                                  "Исполняемый файл оригинального Tappo")
+        self.tappo_path_label = tk.Label(tappo, text=self.tappo_exe_path or "Файл ещё не выбран",
+                                         bg=p["panel_alt"], fg=p["muted"], font=self._ui_font(8),
+                                         wraplength=290, justify="right", anchor="e")
+        self.tappo_path_label.pack(side="right", padx=(6, 8))
+        RoundedButton(tappo, text="Выбрать файл…", command=self.choose_tappo_executable,
+                  bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel_alt"], outline=p["accent_edge"], radius=12,
+                  font=self._ui_font(9), padx=10, pady=6, cursor="hand2").pack(side="right")
+
+        safety = self._panel(page, padx=13, pady=11)
+        safety.pack(fill="x", pady=(10, 0))
+        tk.Label(safety, text="Подключение и безопасность", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(15)).pack(anchor="w")
+        tk.Label(safety, text="CDP-порт временный и локальный. Пока Tappo открыт, другие программы на этом компьютере потенциально могут обратиться к нему: отдельной фильтрации приложений в этой версии пока нет.",
+                 bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
+                 justify="left", anchor="w").pack(anchor="w", fill="x", pady=(5, 8))
+        tk.Label(safety, text="Очистка удаляет только зависшую старую запись CDP после сбоя и доступна при полностью закрытом Tappo. Путь к WuwaTappo.exe и остальные настройки Companion сохраняются.",
+                 bg=p["panel"], fg=p["muted"], font=self._ui_font(8), wraplength=660,
+                 justify="left", anchor="w").pack(anchor="w", fill="x", pady=(5, 8))
+        self.legacy_cleanup_button_settings = RoundedButton(
+            safety, text="Проверить и очистить зависшую запись CDP",
+            command=self.cleanup_legacy_cdp_setup, bg=p["panel_alt"], fg=p["warning"],
+            activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12, padx=10, pady=7,
+            font=self._ui_font(9), cursor="hand2")
+        self.legacy_cleanup_button_settings.pack(anchor="w")
+
+    def _build_logs_page(self, page: tk.Frame) -> None:
+        p = self.palette
+        self._section_heading(page, "Логи", "Диагностика запуска и работы Companion")
+        toolbar = tk.Frame(page, bg=p["body"])
+        toolbar.pack(fill="x", pady=(0, 9))
+        RoundedButton(toolbar, text="Обновить", command=self._refresh_log_page,
+                  bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["body"],
+                  outline=p["accent_edge"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left")
+        RoundedButton(toolbar, text="Копировать всё", command=self._copy_all_logs,
+                  bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
+                  outline=p["outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+        RoundedButton(toolbar, text="Открыть папку логов", command=self._open_log_folder,
+                  bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
+                  outline=p["outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+        panel = self._panel(page, padx=8, pady=8)
+        panel.pack(fill="both", expand=True)
+        text_shell = RoundedFrame(panel, fill=p["entry"], outside=p["panel"],
+                                  outline=p["outline"], radius=13, padx=5, pady=5)
+        text_shell.pack(fill="both", expand=True)
+        text_frame = tk.Frame(text_shell, bg=p["entry"])
+        text_frame.pack(fill="both", expand=True)
+        self.log_text_widget = tk.Text(
+            text_frame, bg=p["entry"], fg=p["text"], insertbackground=p["text"],
+            selectbackground=p["accent"], relief="flat", bd=0, highlightthickness=0,
+            wrap="word", font=("Consolas", max(8, int(9 * self.ui_scale))),
+            padx=10, pady=10, height=18, state="disabled")
+        log_scroll = tk.Scrollbar(text_frame, orient="vertical", command=self.log_text_widget.yview,
+                                  width=8, bg=p["track"], troughcolor=p["entry"], bd=0,
+                                  highlightthickness=0)
+        self.log_text_widget.configure(yscrollcommand=log_scroll.set)
+        self.log_text_widget.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+        self.log_text_widget.bind("<Control-c>", self._copy_selected_logs)
+        self.log_text_widget.bind("<Control-C>", self._copy_selected_logs)
+        self.log_text_widget.bind("<Control-a>", self._select_all_logs)
+        self.log_text_widget.bind("<Control-A>", self._select_all_logs)
+        self.log_context_menu = tk.Menu(
+            self.root, tearoff=0, bg=p["panel_alt"], fg=p["text"],
+            activebackground=p["accent"], activeforeground=p["button"],
+            relief="flat", bd=0,
+        )
+        self.log_context_menu.add_command(label="Копировать выделенное", command=self._copy_selected_logs)
+        self.log_context_menu.add_command(label="Копировать всё", command=self._copy_all_logs)
+        self.log_context_menu.add_separator()
+        self.log_context_menu.add_command(label="Выделить всё", command=self._select_all_logs)
+        self.log_text_widget.bind("<Button-3>", self._show_log_context_menu)
+        self._refresh_log_page()
+
+    def _build_action_footer(self, parent: tk.Frame) -> None:
+        p = self.palette
+        scale = self.ui_scale
+        footer = tk.Frame(parent, bg=p["body"], padx=int(72 * scale), pady=int(8 * scale))
+        self.action_footer = footer
+        action_shell = RoundedFrame(footer, fill=p["accent"], outside=p["body"],
+                                    outline=p["accent_edge"], radius=max(20, int(24 * scale)),
+                                    padx=int(24 * scale), pady=int(7 * scale),
+                                    border_width=UI_OUTLINE_WIDTH)
+        action_shell.pack(fill="x")
+        self.start_button = RoundedButton(
+            action_shell, text="ЗАПУСТИТЬ АВТОФАРМ + АВТОКЛИКЕР", command=self.start,
+            font=self._ui_font(11, "bold"), bg=p["button"], fg=p["button_text"],
+            activebackground=p["sidebar"], activeforeground=p["button_text"], outside=p["accent"], outline=p["button"],
+            padx=int(14 * scale), pady=int(15 * scale), radius=max(13, int(17 * scale)), cursor="hand2")
+        self.start_button.pack(side="left", fill="x", expand=True)
+        self.stop_button = RoundedButton(
+            action_shell, text="СТОП", command=self.stop, font=self._ui_font(10, "bold"),
+            bg=p["panel"], fg=p["text"], activebackground=p["panel_alt"], outside=p["accent"], outline=p["outline"],
+            padx=int(52 * scale), pady=int(15 * scale), radius=max(13, int(17 * scale)), cursor="hand2", state="disabled")
+        self.stop_button.pack(side="left", padx=(int(32 * scale), 0))
+
+    def _show_page(self, name: str) -> None:
+        if name not in getattr(self, "pages", {}):
+            name = "home"
+        self.current_page = name
+        for page in self.pages.values():
+            page.pack_forget()
+        self.pages[name].pack(fill="both", expand=True)
+        for key, button in self.nav_buttons.items():
+            button.configure(bg=self.palette["sidebar"], fg=self.palette["button_text"],
+                             image=self._nav_icon(key, False),
+                             activebackground=self.palette["sidebar"],
+                             activeforeground=self.palette["button_text"],
+                             font=self._ui_font(14, "bold" if key == name else "normal"))
+        if name in {"home", "auto"}:
+            self.action_footer.pack(fill="x", side="bottom")
+        else:
+            self.action_footer.pack_forget()
+        try:
+            self.content_canvas.yview_moveto(0)
+            self.root.after_idle(lambda: self.content_canvas.configure(
+                scrollregion=self.content_canvas.bbox("all")))
+        except tk.TclError:
+            pass
+        if name == "logs":
+            self._refresh_log_page()
+
+    def _refresh_log_page(self) -> None:
+        widget = getattr(self, "log_text_widget", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        # Cancel a pending refresh before scheduling the next one. While the Logs
+        # page is visible it polls the current session, so newly written helper
+        # errors appear without requiring a restart or manual refresh click.
+        pending = getattr(self, "_log_refresh_after_id", None)
+        if pending is not None:
+            try:
+                self.root.after_cancel(pending)
+            except (tk.TclError, AttributeError):
+                pass
+            self._log_refresh_after_id = None
+
+        paths: list[tuple[str, Path]] = [("companion.log · текущая сессия", launch_log_path())]
+        for helper_path, fallback_path in getattr(self, "session_helper_diagnostics", []):
+            if helper_path.is_file():
+                paths.append((helper_path.name, helper_path))
+            # The fallback is useful when elevation/helper startup failed before
+            # PowerShell could create its own diagnostic file.
+            if fallback_path.is_file():
+                paths.append((fallback_path.name + " · резервная запись", fallback_path))
+
+        chunks = []
+        for label, path in paths:
+            try:
+                if path.is_file():
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if lines:
+                        chunks.append(f"===== {label} =====\n" + "\n".join(lines[-350:]))
+            except OSError as exc:
+                chunks.append(f"===== {label} =====\nНе удалось прочитать: {exc}")
+
+        content = "\n\n".join(chunks) if chunks else (
+            "Ошибок и событий в текущей сессии пока нет. Новые записи появятся здесь автоматически."
+        )
+
+        # Refresh the text without throwing the reader back to the first line.
+        # If the reader was already at the bottom, keep following new entries;
+        # otherwise restore the exact top-visible text index.
+        previous_top = None
+        was_at_bottom = False
+        try:
+            previous_top = widget.index("@0,0")
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            view = widget.yview()
+            was_at_bottom = bool(view and float(view[1]) >= 0.995)
+        except (tk.TclError, AttributeError, TypeError, ValueError, IndexError):
+            pass
+
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", content)
+        widget.configure(state="disabled")
+        try:
+            if was_at_bottom:
+                widget.see("end")
+            elif previous_top is not None:
+                widget.yview(previous_top)
+        except (tk.TclError, AttributeError):
+            pass
+
+        if getattr(self, "current_page", None) == "logs" and not getattr(self, "closing", False):
+            try:
+                self._log_refresh_after_id = self.root.after(1500, self._refresh_log_page)
+            except tk.TclError:
+                self._log_refresh_after_id = None
+
+    def _copy_log_text(self, selection_only: bool = False) -> str:
+        widget = getattr(self, "log_text_widget", None)
+        if widget is None or not widget.winfo_exists():
+            return "break"
+        try:
+            if selection_only:
+                try:
+                    content = widget.get("sel.first", "sel.last")
+                except tk.TclError:
+                    return "break"
+            else:
+                content = widget.get("1.0", "end-1c")
+            if not content:
+                return "break"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+            self.root.update_idletasks()
+        except tk.TclError as exc:
+            messagebox.showerror("Не удалось скопировать логи", str(exc), parent=self.root)
+        return "break"
+
+    def _copy_all_logs(self) -> str:
+        return self._copy_log_text(selection_only=False)
+
+    def _copy_selected_logs(self, _event=None) -> str:
+        return self._copy_log_text(selection_only=True)
+
+    def _select_all_logs(self, _event=None) -> str:
+        widget = getattr(self, "log_text_widget", None)
+        if widget is not None and widget.winfo_exists():
+            try:
+                widget.tag_add("sel", "1.0", "end-1c")
+                widget.focus_set()
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _show_log_context_menu(self, event) -> str:
+        menu = getattr(self, "log_context_menu", None)
+        if menu is not None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+        return "break"
+
+    def _open_log_folder(self) -> None:
+        folder = launch_log_path().parent
+        try:
+            if IS_WINDOWS:
+                os.startfile(str(folder))
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as exc:
+            messagebox.showerror("Не удалось открыть папку логов", str(exc), parent=self.root)
+
+    def _on_root_configure(self, event=None) -> None:
+        """Debounce window resize events before recalculating the automatic UI scale."""
+        if (self.closing or self._auto_scale_rebuilding
+                or (event is not None and getattr(event, "widget", self.root) is not self.root)):
+            return
+        pending = self._auto_scale_after_id
+        if pending is not None:
+            try:
+                self.root.after_cancel(pending)
+            except tk.TclError:
+                pass
+        self._auto_scale_after_id = self.root.after(160, self._apply_auto_ui_scale)
+
+    def _apply_auto_ui_scale(self) -> None:
+        self._auto_scale_after_id = None
+        if self.closing or self._auto_scale_rebuilding:
+            return
+        width = max(1, self.root.winfo_width())
+        height = max(1, self.root.winfo_height())
+        next_scale = calculate_auto_ui_scale(width, height)
+        if abs(next_scale - self.ui_scale) < 0.02:
+            return
+
+        # Rebuild the widget tree only after the user stops resizing. Keep the
+        # current page and scroll position so layout adaptation is not disruptive.
+        previous_page = self.current_page
+        previous_scroll = 0.0
+        try:
+            previous_scroll = float(self.content_canvas.yview()[0])
+        except (tk.TclError, AttributeError, IndexError, TypeError, ValueError):
+            pass
+        self.ui_scale = next_scale
+        self.current_page = previous_page
+        self._save_settings()
+        self._auto_scale_rebuilding = True
+        try:
+            self._build_ui()
+        finally:
+            self._auto_scale_rebuilding = False
+
+        def restore_view() -> None:
+            try:
+                self.content_canvas.yview_moveto(previous_scroll)
+            except tk.TclError:
+                pass
+        try:
+            self.root.after_idle(restore_view)
+        except tk.TclError:
+            pass
+
+    def _toggle_maximize(self) -> None:
+        """Toggle the normal Windows maximize/restore state for the main window."""
+        try:
+            current_zoomed = str(self.root.state()) == "zoomed"
+        except tk.TclError:
+            try:
+                current_zoomed = bool(self.root.attributes("-zoomed"))
+            except tk.TclError:
+                current_zoomed = False
+        maximize = not current_zoomed
+        try:
+            self.root.state("zoomed" if maximize else "normal")
+        except tk.TclError:
+            # Some window managers expose maximize only as a wm attribute.
+            try:
+                self.root.attributes("-zoomed", maximize)
+            except tk.TclError as exc:
+                write_launch_log("Не удалось изменить размер окна Companion: " + str(exc))
+                try:
+                    self.cdp_status_var.set("Не удалось развернуть окно средствами оконного менеджера")
+                except (AttributeError, tk.TclError):
+                    pass
+
+    def _on_content_wheel(self, event) -> None:
+        if self.closing:
+            return
+        if getattr(event, "delta", 0):
+            self.content_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _prompt_external_tappo_restart(self) -> None:
+        """Offer to relaunch an externally started Tappo using one elevated helper."""
+        if (self.closing or self.tappo_started_by_companion or self.external_tappo_prompted
+                or self.external_tappo_restart_pending):
+            return
+        self.external_tappo_prompted = True
+        write_launch_log("Обнаружен Wuwa Tappo, запущенный не через Companion")
+        should_restart = messagebox.askyesno(
+            "Wuwa Tappo уже запущен",
+            "Companion обнаружил Wuwa Tappo, который был запущен самостоятельно.\n\n"
+            "В таком режиме Companion не может подключиться к балансу и таймерам.\n\n"
+            "Перезапустить Wuwa Tappo через Companion?\n"
+            "После подтверждения Windows запросит повышение прав UAC. Повышенный helper "
+            "отправит штатный запрос закрытия всем окнам Tappo, дождётся завершения "
+            "процесса и только затем запустит его заново. Принудительное завершение "
+            "не используется.",
+            parent=self.root,
+            default=messagebox.NO,
+        )
+        if not should_restart:
+            self.auto_farm_start_pending = False
+            self.launch_feedback_active = True
+            self.cdp_status_var.set(
+                "Tappo оставлен запущенным самостоятельно · подключение Companion недоступно"
+            )
+            write_launch_log("Пользователь отказался перезапускать уже открытый Tappo")
+            return
+
+        process_ids = get_tappo_process_ids()
+        if process_ids:
+            write_launch_log(
+                "Перезапуск внешнего Tappo через elevated helper; PID="
+                + ",".join(str(pid) for pid in process_ids)
+            )
+            self.cdp_status_var.set("Ожидаю UAC · затем штатно закрою предыдущий Tappo и запущу его заново…")
+            self.launch_feedback_active = True
+            self.launch_tappo(close_existing_process_ids=process_ids)
+        else:
+            # The user may have closed Tappo while the confirmation dialog was open.
+            write_launch_log("Tappo закрылся до подтверждения перезапуска; запускаю обычным способом")
+            self.launch_tappo()
+
+    # -------------------- Tappo state and native controls ------------------
+    def _cdp_monitor_worker(self) -> None:
+        """Poll the local WebView2 endpoint for balance and chest state."""
+        while not self.cdp_stop.is_set():
+            try:
+                if not self.tappo_running:
+                    # Do not overwrite launch_tappo() progress/errors with the idle banner.
+                    if not self.launch_feedback_active:
+                        self._queue_cdp_update(None, None, "Ожидание Wuwa Tappo · запусти его кнопкой выше")
+                elif self.launch_cdp_port is None:
+                    if not self.launch_feedback_active:
+                        self._queue_cdp_update(
+                            None, None,
+                            "Tappo запущен обычным способом · закрой его и запусти кнопкой в Companion",
+                        )
+                else:
+                    port, state, error = tappo_cdp.find_tappo_state(self.launch_cdp_port, timeout=8.0)
+                    if state is not None:
+                        self._queue_cdp_update(port, state, None)
+                    else:
+                        self._queue_cdp_update(None, None, error or "Нет соединения")
+            except Exception as exc:
+                self._queue_cdp_update(None, None, "Ошибка мониторинга: " + str(exc)[:120])
+            self.cdp_stop.wait(CDP_POLL_MS / 1000.0)
+
+    def _queue_cdp_update(self, port, state, error) -> None:
+        try:
+            self.root.after(0, self._apply_cdp_update, port, state, error)
+        except tk.TclError:
+            pass
+
+    def _apply_cdp_update(self, port, state, error) -> None:
+        if self.closing:
+            return
+        if state is None:
+            # A stale idle update may already be queued when the user presses Launch.
+            if (self.launch_feedback_active and isinstance(error, str) and
+                    (error.startswith("Ожидание Wuwa Tappo") or
+                     error.startswith("Tappo запущен обычным способом"))):
+                return
+            self.cdp_state = None
+            self.cdp_port = None
+            self.cdp_logged_in = False
+            if self.tappo_running and self.launch_cdp_port is None:
+                self.profile_var.set("Запустите Tappo через Companion")
+            else:
+                self.profile_var.set("Войдите в WuwaTappo")
+            self.balance_var.set("—")
+            self.live_clicks_var.set("—")
+            self.synced_clicks_var.set("Синхронизировано: — · Списано: —")
+            # Keep local countdown deadlines alive when Tappo hides its chest UI
+            # or the CDP connection briefly drops.
+            self.lower_chest_var.set(self.chest_timers.format("lower"))
+            self.upper_chest_var.set(self.chest_timers.format("upper"))
+            self.cdp_status_var.set(error or "Нет соединения")
+            if self.chest_timers.has_data("lower") or self.chest_timers.has_data("upper"):
+                self.cdp_updated_var.set("Нет связи · таймеры продолжают локальный отсчёт")
+            else:
+                self.cdp_updated_var.set("Ожидание обнаружения сундуков в Tappo")
+            self._refresh_tappo_launch_controls()
+            return
+
+        self.cdp_state = state
+        self.launch_feedback_active = False
+        self.cdp_port = int(port) if isinstance(port, int) else None
+        self.cdp_logged_in = bool(state.get("logged_in"))
+        if state.get("logged_in"):
+            self.chest_timers.update(state)
+        if not state.get("logged_in"):
+            self.profile_var.set("Войдите в WuwaTappo")
+            self.cdp_status_var.set(f"CDP подключён · порт {port} · требуется вход в Tappo")
+            self.balance_var.set("Не выполнен вход")
+        else:
+            nickname = state.get("nickname")
+            if isinstance(nickname, str) and nickname.strip():
+                self.profile_var.set(" ".join(nickname.split())[:64])
+            else:
+                self.profile_var.set("Никнейм не найден")
+            self.cdp_status_var.set(f"Подключено к оригинальному Tappo · локальный порт {port}")
+            balance = state.get("balance")
+            self.balance_var.set(self._format_number(balance) if isinstance(balance, int) else "Не определён")
+        current = state.get("current_clicks")
+        self.live_clicks_var.set(self._format_number(current) if isinstance(current, int) else "—")
+        synced = state.get("synced_clicks")
+        consumed = state.get("consumed_clicks")
+        self.synced_clicks_var.set(
+            f"Синхронизировано: {self._format_number(synced)} · Списано: {self._format_number(consumed)}"
+        )
+        if state.get("logged_in"):
+            self.lower_chest_var.set(self.chest_timers.format("lower"))
+            self.upper_chest_var.set(self.chest_timers.format("upper"))
+        else:
+            self.lower_chest_var.set(self.chest_timers.format("lower", "Войди в Tappo"))
+            self.upper_chest_var.set(self.chest_timers.format("upper", "Войди в Tappo"))
+        self.cdp_updated_var.set("Обновлено только что · источник: интерфейс оригинального Tappo")
+        self._refresh_tappo_launch_controls()
+        if state.get("logged_in") and self.auto_farm_start_pending and not self.auto_farm_start_scheduled:
+            self.auto_farm_start_scheduled = True
+            self.root.after(700, self._run_pending_auto_farm_start)
+
+    def _start_update_check(self) -> None:
+        """Start one non-blocking check for a newer stable GitHub release."""
+        if self.closing or self._update_check_started:
+            return
+        self._update_check_started = True
+        self._update_check_thread = threading.Thread(
+            target=self._update_check_worker,
+            name="GitHubUpdateCheck",
+            daemon=True,
+        )
+        self._update_check_thread.start()
+
+    def _update_check_worker(self) -> None:
+        """Run the network request away from Tk's UI thread."""
+        try:
+            release = check_for_update(
+                VERSION,
+                GITHUB_REPOSITORY,
+                timeout=UPDATE_CHECK_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            # Update checking is best-effort. Offline mode, rate limits, DNS,
+            # and GitHub downtime must not prevent normal Companion startup.
+            return
+        if release is None:
+            return
+        try:
+            self.root.after(0, self._show_update_offer, release)
+        except (tk.TclError, RuntimeError):
+            # The user may close the window while the request is in flight.
+            return
+
+    def _show_update_offer(self, release: LatestRelease) -> None:
+        """Offer the release page without downloading or installing anything."""
+        if self.closing:
+            return
+        write_launch_log(
+            f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
+        )
+        accepted = messagebox.askyesno(
+            "Доступно обновление Wuwa Tappo Companion",
+            f"Установлена версия: {VERSION}\n"
+            f"Доступна новая версия: {release.version}\n\n"
+            "Открыть страницу обновления на GitHub?\n"
+            "Скачивание и установка будут выполняться вручную.",
+            parent=self.root,
+        )
+        if not accepted:
+            return
+        try:
+            opened = webbrowser.open(release.url, new=2, autoraise=True)
+        except Exception:
+            opened = False
+        if not opened:
+            messagebox.showinfo(
+                "Страница обновления",
+                "Не удалось автоматически открыть браузер.\n"
+                f"Открой эту страницу вручную:\n{release.url}",
+                parent=self.root,
+            )
+
+    def _run_pending_auto_farm_start(self) -> None:
+        self.auto_farm_start_scheduled = False
+        if self.auto_farm_start_pending:
+            self._complete_auto_farm_start()
+
+    @staticmethod
+    def _format_number(value) -> str:
+        if not isinstance(value, int) or isinstance(value, bool):
+            return "—"
+        return f"{value:,}".replace(",", " ")
+
+    def _stale_legacy_cdp_entries(self, entries=None) -> list[dict]:
+        """Return old CDP values, excluding the temporary value used by this live launch."""
+        if entries is None:
+            entries = tappo_cdp.find_legacy_cdp_entries()
+        active_value = f"--remote-debugging-port={self.launch_cdp_port}" if self.launch_cdp_port else None
+        return [
+            entry for entry in entries
+            if not (entry.get("hive") == "HKLM" and entry.get("value") == active_value)
+        ]
+
+    def _refresh_tappo_launch_controls(self) -> None:
+        if self.launch_tappo_button is None:
+            return
+        legacy_entries = self._stale_legacy_cdp_entries()
+        if self.legacy_cleanup_button is not None:
+            if legacy_entries:
+                self.legacy_cleanup_button.pack(side="left", padx=(7, 0))
+            else:
+                self.legacy_cleanup_button.pack_forget()
+        settings_cleanup_button = getattr(self, "legacy_cleanup_button_settings", None)
+        if settings_cleanup_button is not None:
+            if legacy_entries:
+                settings_cleanup_button.pack(anchor="w")
+            else:
+                settings_cleanup_button.pack_forget()
+        if self.cdp_state is not None:
+            self.launch_tappo_button.configure(text="Wuwa Tappo запущен через Companion", state="disabled")
+        elif self.tappo_running and self.launch_cdp_port is None:
+            self.launch_tappo_button.configure(text="Закрой Tappo и запусти здесь", state="disabled")
+        elif self.tappo_running:
+            self.launch_tappo_button.configure(text="Ожидаю подключения Tappo…", state="disabled")
+        elif self.launch_pending or self.launch_started_at is not None:
+            self.launch_tappo_button.configure(text="Запуск уже выполняется…", state="disabled")
+        else:
+            self.launch_tappo_button.configure(text="Запустить Wuwa Tappo", state="normal")
+
+    def cleanup_legacy_cdp_setup(self) -> None:
+        """Remove only orphaned legacy CDP values while Tappo is fully closed."""
+        if getattr(self, "launch_pending", False) or getattr(self, "launch_cdp_port", None) is not None or is_tappo_running():
+            messagebox.showwarning(
+                "Очистка пока недоступна",
+                "Сейчас Wuwa Tappo запущен или его запуск ещё проверяется.\n\n"
+                "Очистка CDP-записи во время работы Tappo может оборвать подключение. "
+                "Сначала полностью закрой Wuwa Tappo и дождись завершения запуска в Companion.",
+                parent=self.root,
+            )
+            return
+        detected_entries = tappo_cdp.find_legacy_cdp_entries()
+        entries = self._stale_legacy_cdp_entries(detected_entries)
+        if not entries:
+            if detected_entries:
+                title = "Активная настройка сохранена"
+                details = (
+                    "Найдена только временная CDP-запись текущего запуска Wuwa Tappo. "
+                    "Она нужна работающему Companion и не будет удалена вручную. "
+                    "Helper удалит её автоматически после закрытия Tappo."
+                )
+            else:
+                title = "Зависшие настройки не найдены"
+                details = (
+                    "В HKLM и HKCU не найдены старые записи WuwaTappo.exe с параметром "
+                    "--remote-debugging-port. Ничего удалять не требуется."
+                )
+            messagebox.showinfo(title, details, parent=self.root)
+            self._refresh_tappo_launch_controls()
+            return
+
+        lines = [f"{entry['hive']}: {entry['value']}" for entry in entries]
+        details = "\n".join(lines)
+        accepted = messagebox.askyesno(
+            "Проверка старой настройки",
+            "Найдены следующие параметры WebView2 для WuwaTappo.exe, совпадающие с точным форматом старой настройки Companion:\n\n"
+            + details
+            + "\n\nБудут удалены только перечисленные значения WuwaTappo.exe. Остальные значения и разделы реестра останутся нетронутыми. Для HKLM Windows запросит подтверждение UAC. Продолжить?",
+            parent=self.root,
+        )
+        if not accepted:
+            return
+
+        removed = []
+        errors = []
+        for entry in entries:
+            if entry["hive"] == "HKCU":
+                try:
+                    import winreg
+                    with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        tappo_cdp.LEGACY_CDP_REGISTRY_PATH,
+                        0,
+                        winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0),
+                    ) as key:
+                        current, _kind = winreg.QueryValueEx(key, tappo_cdp.LEGACY_CDP_VALUE_NAME)
+                        if current != entry["value"]:
+                            raise RuntimeError("Значение изменилось после проверки; удаление отменено.")
+                        winreg.DeleteValue(key, tappo_cdp.LEGACY_CDP_VALUE_NAME)
+                    removed.append("HKCU")
+                except Exception as exc:
+                    errors.append(f"HKCU: {exc}")
+            elif entry["hive"] == "HKLM":
+                script = app_resource_path("Cleanup_Legacy_CDP.ps1")
+                if not script.is_file():
+                    errors.append("Не найден Cleanup_Legacy_CDP.ps1 в комплекте приложения.")
+                    continue
+                params = build_powershell_file_arguments(
+                    script, {"Hive": "HKLM", "ExpectedValue": entry["value"]}
+                )
+                try:
+                    shell_execute_elevated(powershell_executable(), params, str(script.parent))
+                    removed.append("HKLM (запущена проверяемая очистка с UAC)")
+                except Exception as exc:
+                    errors.append(f"HKLM: {exc}")
+
+        summary = "\n".join(removed + errors) or "Нет изменений."
+        messagebox.showinfo(
+            "Результат проверки",
+            summary + "\n\nОчистка разрешена только при полностью закрытом Tappo. Если Windows запросила UAC, дождись результата отдельного окна очистки; после этого можно снова запускать Tappo через Companion.",
+            parent=self.root,
+        )
+        self.root.after(1500, self._refresh_tappo_launch_controls)
+
+    def choose_tappo_executable(self, show_confirmation: bool = True) -> bool:
+        initial_dir = None
+        if self.tappo_exe_path:
+            saved_path = Path(self.tappo_exe_path)
+            if saved_path.is_file():
+                initial_dir = str(saved_path.parent)
+        selected = filedialog.askopenfilename(
+            parent=self.root,
+            title="Выбери WuwaTappo.exe",
+            initialdir=initial_dir,
+            filetypes=[("Wuwa Tappo", "WuwaTappo.exe"), ("Исполняемые файлы", "*.exe")],
+        )
+        if not selected:
+            return False
+        path = Path(selected).expanduser().resolve()
+        if not path.is_file() or path.name.casefold() not in TAPPO_EXE_NAMES:
+            messagebox.showerror(
+                "Неподходящий файл",
+                "Выбери именно WuwaTappo.exe из папки установленного Wuwa Tappo.",
+                parent=self.root,
+            )
+            return False
+        self.tappo_exe_path = str(path)
+        if hasattr(self, "tappo_path_label"):
+            try:
+                self.tappo_path_label.configure(text=self.tappo_exe_path)
+            except tk.TclError:
+                pass
+        self._save_settings()
+        if show_confirmation:
+            messagebox.showinfo(
+                "Путь сохранён",
+                "Путь к Wuwa Tappo сохранён. Теперь запускай его кнопкой «Запустить Wuwa Tappo» в Companion.",
+                parent=self.root,
+            )
+        return True
+
+    def launch_tappo(self, close_existing_process_ids: Optional[list[int]] = None) -> None:
+        """Run the launcher, optionally asking its elevated helper to close an external Tappo first."""
+        write_launch_log("Кнопка запуска Companion нажата")
+        self.launch_feedback_active = True
+        self.cdp_status_var.set("Подготавливаю запуск Wuwa Tappo…")
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        try:
+            self._launch_tappo_impl(close_existing_process_ids=close_existing_process_ids)
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            write_launch_log("Необработанная ошибка запуска: " + detail)
+            self.cdp_status_var.set("Ошибка обработчика запуска · " + detail[:110])
+            try:
+                self.root.update_idletasks()
+                messagebox.showerror(
+                    "Ошибка запуска Wuwa Tappo",
+                    detail + "\n\nДиагностика сохранена в:" + "\n" + str(launch_log_path()),
+                    parent=self.root,
+                )
+            except Exception:
+                pass
+
+    def _launch_tappo_impl(self, close_existing_process_ids: Optional[list[int]] = None) -> None:
+        """Launch Tappo elevated; the helper may gracefully close previously running PIDs."""
+        if getattr(self, "external_tappo_restart_pending", False):
+            self.cdp_status_var.set("Ожидаю закрытия уже запущенного Wuwa Tappo…")
+            self._refresh_tappo_launch_controls()
+            return
+        if self.launch_pending or self.launch_started_at is not None:
+            write_launch_log("Повторное нажатие проигнорировано: запуск Tappo уже выполняется")
+            self.cdp_status_var.set("Запуск Wuwa Tappo уже выполняется · повторный запуск не нужен")
+            self._refresh_tappo_launch_controls()
+            return
+        if not IS_WINDOWS:
+            self.cdp_status_var.set("Запуск Tappo доступен только в Windows")
+            messagebox.showerror("Недоступно", "Запуск Wuwa Tappo через Companion поддерживается только в Windows.", parent=self.root)
+            return
+        write_launch_log("Проверка: Windows; проверяю, не запущен ли Tappo")
+        if is_tappo_running() and not close_existing_process_ids:
+            if self.launch_cdp_port is not None:
+                self.cdp_status_var.set("Tappo уже запущен через Companion · ожидаю подключения")
+                messagebox.showinfo("Wuwa Tappo уже запущен", "Tappo уже запущен через Companion. Дождись подключения или проверь статус выше.", parent=self.root)
+            else:
+                self.cdp_status_var.set("Tappo уже запущен отдельно · подтверди перезапуск")
+                messagebox.showwarning(
+                    "Сначала закрой Wuwa Tappo",
+                    "Сейчас Tappo уже открыт. Чтобы перезапустить его, используй подтверждение, которое Companion показывает при обнаружении внешнего запуска.",
+                    parent=self.root,
+                )
+            return
+
+        executable = Path(self.tappo_exe_path).expanduser() if self.tappo_exe_path else None
+        if executable is None or not executable.is_file():
+            self.cdp_status_var.set("Выбери WuwaTappo.exe в открывшемся окне…")
+            write_launch_log("Путь к WuwaTappo.exe не сохранён или недействителен; открываю диалог выбора")
+            try:
+                self.root.lift()
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            if not self.choose_tappo_executable(show_confirmation=False):
+                self.cdp_status_var.set("Запуск отменён · файл WuwaTappo.exe не выбран")
+                write_launch_log("Пользователь не выбрал файл WuwaTappo.exe")
+                return
+            executable = Path(self.tappo_exe_path).expanduser() if self.tappo_exe_path else None
+        if executable is None or not executable.is_file():
+            self.cdp_status_var.set("Не найден выбранный файл WuwaTappo.exe")
+            write_launch_log("После выбора путь к WuwaTappo.exe недействителен")
+            return
+
+        write_launch_log("Выбран EXE: " + str(executable))
+        helper = app_resource_path("Launch_Tappo_Elevated.ps1")
+        if not helper.is_file():
+            self.cdp_status_var.set("Не найден Launch_Tappo_Elevated.ps1 · распакуй архив полностью")
+            write_launch_log("Не найден PowerShell-helper: " + str(helper))
+            messagebox.showerror(
+                "Не найден компонент запуска",
+                f"В комплекте Companion отсутствует Launch_Tappo_Elevated.ps1. Распакуй полный архив версии {VERSION}.",
+                parent=self.root,
+            )
+            return
+
+        self.launch_pending = True
+        try:
+            port = get_dynamic_loopback_port()
+            status_dir = settings_path().parent / "launch_status"
+            status_dir.mkdir(parents=True, exist_ok=True)
+            status_path = status_dir / (uuid.uuid4().hex + ".json")
+            diagnostic_path = helper_log_path(port)
+            diagnostics = getattr(self, "session_helper_diagnostics", None)
+            if diagnostics is None:
+                diagnostics = []
+                self.session_helper_diagnostics = diagnostics
+            diagnostics.append((diagnostic_path, Path(str(status_path) + ".trace")))
+            # The elevated helper may fail before its first PowerShell line is
+            # executed (for example, script host/UAC startup failure). Create
+            # its existing fallback trace in the user-writable status folder
+            # before dispatch so every attempt has a diagnostic artifact.
+            helper_fallback_trace = Path(str(status_path) + ".trace")
+            helper_fallback_trace.write_text(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Companion dispatched elevated helper; "
+                f"port={port}; executable={executable.resolve()}; expectedHelperLog={diagnostic_path}\n",
+                encoding="utf-8",
+            )
+            helper_parameters = {
+                "ExecutablePath": str(executable.resolve()),
+                "Port": port,
+                "StatusPath": str(status_path),
+                "DiagnosticPath": str(diagnostic_path),
+                **({"CloseProcessIds": ",".join(str(int(pid)) for pid in close_existing_process_ids if int(pid) > 0)}
+                   if close_existing_process_ids else {}),
+            }
+            params = build_powershell_encoded_arguments(
+                helper,
+                helper_parameters,
+                helper_fallback_trace,
+                diagnostic_path,
+                status_path,
+            )
+            self.cdp_status_var.set(
+                "Ожидаю подтверждение UAC Windows…" if not close_existing_process_ids
+                else "Ожидаю UAC · затем штатно закрою старый экземпляр Tappo…"
+            )
+            self.root.update_idletasks()
+            write_launch_log(
+                f"Запускаю PowerShell-helper; порт={port}; status={status_path}; "
+                f"helperLog={diagnostic_path}; fallbackTrace={helper_fallback_trace}"
+            )
+            # Never use the game's drive as the elevated process working directory:
+            # mapped/network drives can be absent from the UAC token. The helper
+            # switches to the game's folder itself only when starting Tappo.
+            shell_execute_elevated(
+                powershell_executable(),
+                params,
+                str(helper.parent),
+                startup_markers=[diagnostic_path, helper_fallback_trace, status_path],
+                startup_timeout=10.0,
+            )
+            write_launch_log("ShellExecuteEx вернул успех; повышенный helper подтвердил старт")
+        except PermissionError as exc:
+            self.launch_pending = False
+            try:
+                status_path.unlink(missing_ok=True)
+            except (OSError, UnboundLocalError):
+                pass
+            write_launch_log("UAC отменён: " + str(exc))
+            messagebox.showinfo("Запуск отменён", str(exc), parent=self.root)
+            self.cdp_status_var.set("Запуск отменён · Wuwa Tappo не запускался")
+            self._refresh_tappo_launch_controls()
+            return
+        except (OSError, ValueError) as exc:
+            self.launch_pending = False
+            try:
+                status_path.unlink(missing_ok=True)
+            except (OSError, UnboundLocalError):
+                pass
+            write_launch_log("Не удалось вызвать PowerShell-helper: " + repr(exc))
+            messagebox.showerror("Не удалось запустить Wuwa Tappo", str(exc), parent=self.root)
+            self.cdp_status_var.set("Не удалось вызвать helper · " + str(exc)[:100])
+            self._refresh_tappo_launch_controls()
+            return
+        except Exception as exc:
+            self.launch_pending = False
+            try:
+                status_path.unlink(missing_ok=True)
+            except (OSError, UnboundLocalError):
+                pass
+            detail = f"{type(exc).__name__}: {exc}"
+            write_launch_log("Неожиданная ошибка подготовки elevated helper: " + detail)
+            messagebox.showerror("Ошибка подготовки запуска", detail, parent=self.root)
+            self.cdp_status_var.set("Ошибка подготовки запуска · " + detail[:100])
+            self._refresh_tappo_launch_controls()
+            return
+
+        self.launch_pending = False
+        self.tappo_started_by_companion = True
+        self.tappo_process = None  # The elevated PowerShell helper owns the Tappo process.
+        self.launch_status_path = status_path
+        self.launch_diagnostic_path = diagnostic_path
+        self.launch_fallback_trace_path = helper_fallback_trace
+        self.launch_cdp_port = port
+        self.launch_started_at = time.monotonic()
+        self.tappo_seen_running = False
+        self.cdp_port = None
+        self.cdp_status_var.set("Подтверждение UAC получено · проверяю запуск Tappo и CDP…")
+        write_launch_log("UAC принят; Companion начал проверять состояние процесса и CDP")
+        self.cdp_updated_var.set("Временная настройка HKLM будет удалена после закрытия Tappo")
+        self._refresh_tappo_launch_controls()
+        self._save_settings()
+
+    # ----------------------------- settings --------------------------------
+    def _load_settings(self) -> None:
+        try:
+            data = json.loads(settings_path().read_text(encoding="utf-8"))
+            interval = int(data.get("interval_ms", DEFAULT_INTERVAL_MS))
+            interval = max(MIN_INTERVAL_MS, min(MAX_INTERVAL_MS, interval))
+            self.interval_var.set(str(interval))
+            self.require_tappo_var.set(bool(data.get("require_tappo", True)))
+            self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
+            self.language_var.set("Русский")
+            saved_key = str(data.get("hotkey_key", "End"))
+            try:
+                saved_modifiers = int(data.get("hotkey_modifiers", 0)) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT)
+            except (TypeError, ValueError):
+                saved_modifiers = 0
+            saved_vk = hotkey_keysym_to_vk(saved_key)
+            if saved_vk is not None:
+                self.hotkey_key = saved_key
+                self.hotkey_vk = saved_vk
+                self.hotkey_modifiers = saved_modifiers
+                display = format_hotkey(saved_key, saved_modifiers)
+                self.hotkey_display_var.set(display)
+                self.hotkey_summary_var.set(f"Клавиша {display}")
+            # ui_scale is now derived from the current window size. Ignore the
+            # legacy manually-saved value from older releases.
+            self.ui_scale = 1.0
+            saved_autostart = data.get("autostart_command")
+            self.autostart_command = saved_autostart if isinstance(saved_autostart, str) else None
+            tappo_exe = data.get("tappo_exe_path")
+            if isinstance(tappo_exe, str) and tappo_exe.strip():
+                self.tappo_exe_path = tappo_exe.strip()
+            mode = data.get("mode", MODE_BOTH)
+            self.mode_var.set(mode if mode in VALID_MODES else MODE_BOTH)
+            target = data.get("target")
+            if isinstance(target, list) and len(target) == 2:
+                x, y = target
+                if isinstance(x, int) and isinstance(y, int):
+                    self.target = (x, y)
+                    self.target_var.set(f"X: {x}    Y: {y}")
+        except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            pass
+        if IS_WINDOWS:
+            try:
+                registered = read_autostart_command()
+                if registered:
+                    current_command = build_autostart_command()
+                    self.autostart_var.set(registered in {current_command, self.autostart_command})
+                else:
+                    self.autostart_var.set(False)
+            except (OSError, RuntimeError):
+                self.autostart_var.set(False)
+
+    def _get_interval(self) -> int:
+        try:
+            value = int(self.interval_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("Укажи целое число миллисекунд.") from exc
+        if not MIN_INTERVAL_MS <= value <= MAX_INTERVAL_MS:
+            raise ValueError(f"Интервал должен быть от {MIN_INTERVAL_MS} до {MAX_INTERVAL_MS} мс.")
+        return value
+
+    def _save_settings(self) -> None:
+        if not hasattr(self, "interval_var"):
+            return
+        try:
+            try:
+                interval = self._get_interval()
+            except ValueError:
+                interval = DEFAULT_INTERVAL_MS
+            data = {
+                "interval_ms": interval,
+                "target": list(self.target) if self.target is not None else None,
+                "require_tappo": bool(self.require_tappo_var.get()),
+                "mode": self.mode_var.get() if self.mode_var.get() in VALID_MODES else MODE_BOTH,
+                "tappo_exe_path": self.tappo_exe_path,
+                "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
+                "language": "ru",
+                # Keep the legacy config key fixed to light for older builds/tools.
+                "theme": "Основная белая тема",
+                "hotkey_key": self.hotkey_key,
+                "hotkey_modifiers": self.hotkey_modifiers,
+                "ui_scale": max(0.85, min(1.25, float(self.ui_scale))),
+                "autostart_command": self.autostart_command,
+            }
+            path = settings_path()
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(path)
+        except (OSError, tk.TclError):
+            pass
+
+    def _on_autostart_change(self) -> None:
+        requested = bool(self.autostart_var.get())
+        try:
+            command = set_autostart_enabled(requested, self.autostart_command)
+            self.autostart_command = command if requested else None
+            self._save_settings()
+            if requested:
+                messagebox.showinfo(
+                    "Автозапуск включён",
+                    "Wuwa Tappo Companion добавлен в автозагрузку Windows. Его состояние можно увидеть в Диспетчере задач → Автозагрузка приложений.",
+                    parent=self.root,
+                )
+        except Exception as exc:
+            self.autostart_var.set(not requested)
+            messagebox.showerror("Не удалось изменить автозапуск", str(exc), parent=self.root)
+
+    def _on_auto_farm_start_change(self) -> None:
+        self._save_settings()
+        if not self.auto_farm_on_start_var.get():
+            self.auto_farm_start_pending = False
+
+    def _on_language_change(self, _event=None) -> None:
+        # Russian is currently the only implemented locale.
+        self.language_var.set("Русский")
+        self._save_settings()
+
+    def _begin_auto_farm_on_start(self) -> None:
+        if self.closing or not self.auto_farm_on_start_var.get():
+            return
+        if self.running:
+            return
+        self.auto_farm_start_pending = True
+        if self.external_tappo_restart_pending:
+            self.cdp_status_var.set("Ожидаю перезапуска Tappo через Companion перед запуском автофарма")
+            return
+        if is_tappo_running():
+            # The regular process monitor will ask whether to restart this external
+            # instance. Keep the auto-farm request pending until the CDP session is ready.
+            self.auto_farm_start_pending = True
+            self.cdp_status_var.set(
+                "Обнаружен уже запущенный Tappo · ожидаю решения о перезапуске через Companion"
+            )
+            return
+        if not self.tappo_exe_path or not Path(self.tappo_exe_path).is_file():
+            messagebox.showinfo(
+                "Нужно выбрать Wuwa Tappo",
+                "Для автоматического запуска автофарма сначала выбери файл WuwaTappo.exe. После выбора Companion запустит Tappo и дождётся подключения.",
+                parent=self.root,
+            )
+            if not self.choose_tappo_executable(show_confirmation=False):
+                self.auto_farm_start_pending = False
+                return
+        self.launch_tappo()
+        if self.launch_cdp_port is None:
+            self.auto_farm_start_pending = False
+
+    def _complete_auto_farm_start(self) -> None:
+        if self.closing or not self.auto_farm_on_start_var.get():
+            return
+        if not self.cdp_logged_in or self.running:
+            return
+        self.auto_farm_start_pending = False
+        self.start()
+
+    def _on_mode_change(self) -> None:
+        mode = self.mode_var.get()
+        if mode not in VALID_MODES:
+            mode = MODE_BOTH
+            self.mode_var.set(mode)
+        clicker_enabled, collector_enabled = mode_features(mode)
+        if mode == MODE_BOTH:
+            hint = "Автокликер набирает клики, автофарм параллельно собирает сундуки. Курсор занят кликами."
+            button_text = "ЗАПУСТИТЬ АВТОФАРМ + АВТОКЛИКЕР"
+        elif mode == MODE_FARM_ONLY:
+            hint = "Только сбор готовых сундуков. Companion не двигает мышь и не генерирует клики — можно работать за компьютером."
+            button_text = "ЗАПУСТИТЬ ТОЛЬКО АВТОФАРМ"
+        else:
+            hint = "Только накопление кликов. Автоматическое открытие сундуков отключено; физический способ может занимать курсор."
+            button_text = "ЗАПУСТИТЬ ТОЛЬКО АВТОКЛИКЕР"
+        if hasattr(self, "mode_hint_var"):
+            self.mode_hint_var.set(hint)
+        if hasattr(self, "start_button") and not self.running:
+            self.start_button.configure(text=button_text, bg=self.palette.get("button", "#995E3F"),
+                                         fg=self.palette.get("button_text", "#FFF0D1"))
+        for radio in getattr(self, "mode_buttons", []):
+            radio.configure(state="disabled" if self.running else "normal")
+        for value, widgets in getattr(self, "mode_card_frames", {}).items():
+            pill, detail_card, radio = widgets
+            selected = value == mode
+            pill.configure(bg=self.palette["accent"] if selected else self.palette["panel_alt"])
+            detail_card.configure(bg=self.palette["panel"] if selected else self.palette["panel_alt"])
+            radio.configure(
+                bg=self.palette["accent"] if selected else self.palette["panel_alt"],
+                fg=self.palette["button"] if selected else self.palette["text"],
+                activebackground=self.palette["accent"] if selected else self.palette["panel_alt"],
+                selectcolor=self.palette["accent_edge"] if selected else self.palette["accent"],
+            )
+            for child in detail_card.winfo_children():
+                child.configure(bg=self.palette["panel"] if selected else self.palette["panel_alt"])
+        self._update_target_controls()
+        if not self.running:
+            if not clicker_enabled:
+                self.status_var.set("Автокликер выключен в выбранном режиме")
+            if not collector_enabled:
+                self.chest_auto_status_var.set("Автосбор отключён в выбранном режиме")
+        self._save_settings()
+
+    def _update_target_controls(self) -> None:
+        if self.target_select_button is None or self.target_clear_button is None:
+            return
+        clicker_enabled = self.mode_var.get() != MODE_FARM_ONLY
+        enabled = not self.running and clicker_enabled
+        state = "normal" if enabled else "disabled"
+        self.target_select_button.configure(state=state)
+        self.target_clear_button.configure(state=state)
+        if hasattr(self, "interval_spin"):
+            self.interval_spin.configure(state=state)
+        if self.target is None:
+            label = "Точка не выбрана · CDP определит чибика автоматически"
+        else:
+            label = f"Точка автокликера: X {self.target[0]} · Y {self.target[1]}"
+        if not clicker_enabled:
+            label = "Точка и интервал не используются · курсор свободен"
+        self.target_var.set(label)
+
+    # ------------------------------- monitor --------------------------------
+    def _monitor_tick(self) -> None:
+        if self.closing:
+            return
+        now = time.monotonic()
+        # Process and click-file checks are deliberately independent.
+        process_running = is_tappo_running()
+        self.tappo_running = process_running
+        if process_running:
+            if (not self.tappo_started_by_companion and self.launch_cdp_port is None
+                    and not self.launch_pending and not self.external_tappo_restart_pending
+                    and not self.external_tappo_prompted):
+                self._prompt_external_tappo_restart()
+        elif (self.last_tappo_process_running and self.launch_cdp_port is None
+              and not self.launch_pending):
+            self.external_tappo_prompted = False
+            self.tappo_started_by_companion = False
+            self.launch_feedback_active = False
+        self.last_tappo_process_running = process_running
+        if self.launch_cdp_port is not None:
+            launch_status = None
+            if self.launch_status_path is not None and self.launch_status_path.is_file():
+                try:
+                    launch_status = json.loads(self.launch_status_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    launch_status = None
+            status_kind = launch_status.get("status") if isinstance(launch_status, dict) else None
+            close_failed = status_kind == "close-failed"
+            bootstrap_failed = (
+                status_kind == "error"
+                and isinstance(launch_status, dict)
+                and launch_status.get("stage") == "powershell-bootstrap"
+            )
+            if (bootstrap_failed or (not process_running and status_kind in {"error", "exited"}) or close_failed):
+                if status_kind in {"error", "close-failed"}:
+                    launch_error = str(launch_status.get("error") or "Неизвестная ошибка запуска")[:180]
+                    prefix = "Не удалось штатно закрыть Tappo · " if close_failed else "Ошибка запуска Wuwa Tappo · "
+                    self.cdp_status_var.set(prefix + launch_error)
+                    write_launch_log("PowerShell-helper сообщил ошибку: " + launch_error)
+                else:
+                    exit_code = launch_status.get("exitCode", "неизвестен")
+                    self.cdp_status_var.set(f"Wuwa Tappo завершился · код выхода {exit_code}")
+                    write_launch_log(f"PowerShell-helper завершился; exitCode={exit_code}")
+                self.launch_cdp_port = None
+                self.launch_started_at = None
+                self.tappo_seen_running = False
+                self.tappo_started_by_companion = False
+                if self.launch_status_path is not None:
+                    try:
+                        self.launch_status_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.launch_status_path = None
+                self.launch_diagnostic_path = None
+                self.launch_fallback_trace_path = None
+            elif process_running:
+                self.tappo_seen_running = True
+            elif self.tappo_seen_running:
+                self.launch_cdp_port = None
+                self.launch_started_at = None
+                self.tappo_seen_running = False
+                self.tappo_process = None
+                if self.launch_status_path is not None:
+                    try:
+                        self.launch_status_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.launch_status_path = None
+                self.launch_diagnostic_path = None
+                self.launch_fallback_trace_path = None
+                self.cdp_port = None
+                self.cdp_state = None
+                self.cdp_logged_in = False
+                self.launch_feedback_active = True
+                self.cdp_status_var.set("Wuwa Tappo закрыт · временное подключение завершено")
+            elif (self.launch_started_at is not None
+                  and now - self.launch_started_at > 90.0):
+                self.launch_cdp_port = None
+                self.launch_started_at = None
+                self.tappo_process = None
+                self.tappo_started_by_companion = False
+                launch_error = None
+                if self.launch_status_path is not None:
+                    try:
+                        if self.launch_status_path.is_file():
+                            launch_error = json.loads(self.launch_status_path.read_text(encoding="utf-8")).get("error")
+                            self.launch_status_path.unlink(missing_ok=True)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                    self.launch_status_path = None
+                if launch_error:
+                    self.cdp_status_var.set("Не удалось запустить Tappo · " + str(launch_error)[:140])
+                else:
+                    diagnostic_hint = str(self.launch_diagnostic_path) if self.launch_diagnostic_path else str(log_session_path())
+                    fallback_hint = str(self.launch_fallback_trace_path) if self.launch_fallback_trace_path else "резервный trace не создан"
+                    self.cdp_status_var.set("Нет ответа helper · журнал запуска сохранён")
+                    write_launch_log(
+                        "Файл состояния helper не получен. Диагностика helper: "
+                        + diagnostic_hint + "; резервный trace: " + fallback_hint
+                    )
+                write_launch_log("Тайм-аут Companion; статус helper=" + (str(launch_error) if launch_error else "не записан"))
+                self.launch_diagnostic_path = None
+                self.launch_fallback_trace_path = None
+        if process_running and self.launch_cdp_port is None:
+            self.launch_feedback_active = False
+        if process_running:
+            self.tappo_state_var.set("Оригинальный Wuwa Tappo запущен")
+            self.tappo_state_label.configure(fg=self.palette.get("good", "#16803c"))
+            self.monitor_dot.configure(fg=self.palette.get("good", "#22a06b"))
+        else:
+            self.tappo_state_var.set("Wuwa Tappo не запущен")
+            self.tappo_state_label.configure(fg=self.palette.get("warning", "#b54708"))
+            self.monitor_dot.configure(fg=self.palette.get("warning", "#d97706"))
+        self._refresh_tappo_launch_controls()
+
+        snapshot = find_click_file()
+        if snapshot is not None:
+            self.snapshot = snapshot
+            self.clicks_var.set(f"{snapshot.count:,}".replace(",", " "))
+            modified = snapshot.modified_ns / 1_000_000_000
+            stamp = time.strftime("%H:%M:%S", time.localtime(modified))
+            age = max(0, int(time.time() - modified))
+            if age < 10:
+                freshness = "только что"
+            elif age < 60:
+                freshness = f"{age} сек. назад"
+            else:
+                freshness = f"{age // 60} мин. назад"
+            self.updated_var.set(f"Файл обновлён: {stamp} · {freshness}")
+        else:
+            self.snapshot = None
+            self.clicks_var.set("—")
+            self.updated_var.set("Войди в оригинальный Tappo и проверь наличие локального профиля Global")
+
+        if self.running and not process_running:
+            self.stop(show_message=False)
+            self.status_var.set("Остановлено: Wuwa Tappo закрыт")
+
+        self.root.after(POLL_MS, self._monitor_tick)
+
+    # --------------------------- target picker -----------------------------
+    def choose_target(self) -> None:
+        if self.running or self.mode_var.get() == MODE_FARM_ONLY:
+            return
+        self.root.withdraw()
+        self.root.after(180, self._open_picker)
+
+    def _open_picker(self) -> None:
+        if self.closing:
+            return
+        x, y, width, height = get_virtual_screen()
+        overlay = tk.Toplevel(self.root)
+        overlay.overrideredirect(True)
+        overlay.attributes("-topmost", True)
+        overlay.attributes("-alpha", 0.34)
+        overlay.configure(bg="#172b4d", cursor="crosshair")
+        overlay.geometry(f"{width}x{height}{x:+d}{y:+d}")
+
+        panel = tk.Frame(overlay, bg="#ffffff", padx=24, pady=16)
+        panel.place(relx=0.5, rely=0.08, anchor="n")
+        tk.Label(panel, text="Кликни по области питомца Wuwa Tappo",
+                 bg="#ffffff", fg="#172235", font=("Segoe UI", 15, "bold")).pack()
+        tk.Label(panel, text="Esc — отмена выбора",
+                 bg="#ffffff", fg="#667085", font=("Segoe UI", 10)).pack(pady=(5, 0))
+
+        def capture(_event=None) -> None:
+            if not IS_WINDOWS:
+                return
+            point = POINT()
+            if not user32.GetCursorPos(ctypes.byref(point)):
+                return
+            self.target = (int(point.x), int(point.y))
+            self.target_var.set(f"X: {point.x}    Y: {point.y}")
+            self._save_settings()
+            overlay.destroy()
+            self.root.deiconify()
+            self.root.lift()
+
+        def cancel(_event=None) -> None:
+            overlay.destroy()
+            self.root.deiconify()
+            self.root.lift()
+
+        overlay.bind("<Button-1>", capture)
+        overlay.bind("<Escape>", cancel)
+        panel.bind("<Button-1>", capture)
+        for child in panel.winfo_children():
+            child.bind("<Button-1>", capture)
+        overlay.focus_force()
+
+    def clear_target(self) -> None:
+        if self.running or self.mode_var.get() == MODE_FARM_ONLY:
+            return
+        self.target = None
+        self._update_target_controls()
+        self._save_settings()
+
+    # ------------------------------ clicker --------------------------------
+    def _apply_hotkey(self, key_name: str, virtual_key: int, modifiers: int,
+                      log_action: str = "changed") -> None:
+        """Apply, display and persist one normalized global hotkey."""
+        modifiers &= MOD_CONTROL | MOD_ALT | MOD_SHIFT
+        self.hotkey_key = key_name
+        self.hotkey_vk = virtual_key
+        self.hotkey_modifiers = modifiers
+        display = format_hotkey(key_name, modifiers)
+        self.hotkey_display_var.set(display)
+        self.hotkey_summary_var.set(f"Клавиша {display}")
+        self.hotkey_var.set(f"{display} — глобальная остановка Companion")
+        self._save_settings()
+        write_launch_log(
+            f"Hotkey {log_action}: {display}; vk=0x{virtual_key:02X}; modifiers=0x{modifiers:02X}"
+        )
+
+    def _reset_hotkey(self) -> None:
+        if self.running:
+            messagebox.showinfo(
+                "Сначала останови работу",
+                "Горячую клавишу можно менять после остановки Companion.",
+                parent=self.root,
+            )
+            return
+        self._apply_hotkey("End", VK_END, 0, log_action="reset to default")
+
+    def _choose_hotkey(self) -> None:
+        if self.running:
+            messagebox.showinfo("Сначала останови работу",
+                "Горячую клавишу можно менять после остановки Companion.", parent=self.root)
+            return
+        p = self.palette
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Выбор горячей клавиши")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(bg=p["body"])
+        dialog.geometry("390x190")
+        outer = RoundedFrame(dialog, fill=p["panel"], outside=p["body"],
+                             outline=p["outline"], radius=18, padx=18, pady=16)
+        outer.pack(fill="both", expand=True, padx=9, pady=9)
+        tk.Label(outer, text="Нажми нужную клавишу или комбинацию",
+                 bg=p["panel"], fg=p["text"], font=self._ui_font(12, "bold"),
+                 wraplength=330, justify="center").pack(fill="x")
+        capture_var = tk.StringVar(value="Ожидаю нажатие…")
+        tk.Label(outer, textvariable=capture_var, bg=p["panel_alt"], fg=p["button"],
+                 font=self._ui_font(16, "bold"), padx=12, pady=12).pack(fill="x", pady=(12, 8))
+        tk.Label(outer, text="Можно использовать Ctrl, Alt или Shift. Esc — отмена.",
+                 bg=p["panel"], fg=p["muted"], font=self._ui_font(8),
+                 wraplength=330, justify="center").pack(fill="x")
+
+        modifier_keys = {"Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R"}
+        def capture(event):
+            keysym = event.keysym
+            if keysym == "Escape":
+                dialog.destroy()
+                return "break"
+            if keysym in modifier_keys:
+                capture_var.set("Теперь нажми основную клавишу…")
+                return "break"
+            virtual_key = hotkey_keysym_to_vk(keysym)
+            if virtual_key is None:
+                capture_var.set(f"Клавиша «{keysym}» не поддерживается. Попробуй другую.")
+                return "break"
+            modifiers = tkinter_state_to_hotkey_modifiers(event.state)
+            key_name = keysym.upper() if len(keysym) == 1 else keysym
+            self._apply_hotkey(key_name, virtual_key, modifiers)
+            dialog.destroy()
+            return "break"
+        dialog.bind("<KeyPress>", capture)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.focus_force()
+        dialog.after(80, dialog.focus_force)
+
+    def _start_hotkey(self) -> bool:
+        if not IS_WINDOWS:
+            messagebox.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
+            return False
+        if self.hotkey_thread is not None and self.hotkey_thread.is_alive():
+            if self.hotkey_thread_id is not None:
+                user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
+            self.hotkey_thread.join(timeout=1.0)
+            if self.hotkey_thread.is_alive():
+                messagebox.showerror("Горячая клавиша занята",
+                    "Предыдущий обработчик горячей клавиши ещё не завершился.", parent=self.root)
+                return False
+        self.hotkey_ready.clear()
+        self.hotkey_registered = False
+        self.hotkey_thread_id = None
+        modifiers = self.hotkey_modifiers | MOD_NOREPEAT
+        virtual_key = self.hotkey_vk
+        self.hotkey_thread = threading.Thread(
+            target=self._hotkey_worker, args=(modifiers, virtual_key),
+            name="GlobalStopHotkey", daemon=True)
+        self.hotkey_thread.start()
+        if not self.hotkey_ready.wait(timeout=1.0) or not self.hotkey_registered:
+            if self.hotkey_thread_id is not None:
+                user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
+            self.hotkey_thread_id = None
+            display = self.hotkey_display_var.get()
+            messagebox.showerror(
+                "Не удалось зарегистрировать горячую клавишу",
+                f"Комбинация {display} уже занята другой программой или Windows отказала в регистрации. Выбери другую комбинацию в настройках.",
+                parent=self.root,
+            )
+            return False
+        display = self.hotkey_display_var.get()
+        self.hotkey_var.set(f"{display} — немедленная остановка AFK-фарма")
+        return True
+
+    def start(self) -> None:
+        if self.running:
+            return
+        if not IS_WINDOWS:
+            messagebox.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
+            return
+        if not self.tappo_running:
+            messagebox.showinfo("Wuwa Tappo не запущен", "Сначала запусти оригинальный Wuwa Tappo.", parent=self.root)
+            return
+
+        mode = self.mode_var.get()
+        if mode not in VALID_MODES:
+            mode = MODE_BOTH
+            self.mode_var.set(mode)
+        run_clicker, run_collector = mode_features(mode)
+
+        # Chest collection needs a live, authenticated local CDP connection.
+        # A physical clicker-only session can work without CDP when a screen
+        # target is selected; CDP remains an optional fallback in that case.
+        cdp_ready = isinstance(self.cdp_state, dict) and bool(self.cdp_state.get("logged_in"))
+        if mode_requires_cdp(mode) and not cdp_ready:
+            messagebox.showinfo(
+                "Нет подключения к Tappo",
+                "Для автофарма сундуков запусти Wuwa Tappo кнопкой в верхнем блоке Companion и войди в аккаунт. Дождись статуса «Подключено к оригинальному Tappo» и попробуй снова.",
+                parent=self.root,
+            )
+            return
+        if run_clicker and not cdp_ready and self.target is None:
+            messagebox.showinfo(
+                "Нужен способ клика",
+                "Для автокликера без CDP выбери экранную точку на чибике. Либо запусти Tappo кнопкой в Companion — тогда Companion сам найдёт питомца.",
+                parent=self.root,
+            )
+            return
+
+        interval_ms = DEFAULT_INTERVAL_MS
+        if run_clicker:
+            try:
+                interval_ms = self._get_interval()
+            except ValueError as exc:
+                messagebox.showerror("Некорректный интервал", str(exc), parent=self.root)
+                return
+        if not self._start_hotkey():
+            return
+
+        self._save_settings()
+        self.active_mode = mode
+        self.click_count = 0
+        self.session_count_var.set("Отправлено Companion: 0" if run_clicker else "Автокликер выключен")
+        self.running = True
+        self.stop_event.clear()
+        self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.interval_spin.configure(state="disabled")
+        self._update_target_controls()
+        for radio in self.mode_buttons:
+            radio.configure(state="disabled")
+        self.hotkey_var.set(f"{self.hotkey_display_var.get()} — остановить выбранные задачи Companion")
+
+        if run_clicker and run_collector:
+            self.status_var.set("Автокликер работает · курсор используется для кликов")
+            self.chest_auto_status_var.set("Автосбор включён · проверяю готовность сундуков")
+            self.start_button.configure(text="АВТОФАРМ + АВТОКЛИКЕР РАБОТАЮТ")
+        elif run_collector:
+            self.status_var.set("Только автофарм · курсор свободен")
+            self.chest_auto_status_var.set("Автосбор включён · клики не генерируются")
+            self.start_button.configure(text="АВТОФАРМ РАБОТАЕТ · КУРСОР СВОБОДЕН")
+        else:
+            self.status_var.set("Только автокликер · сбор сундуков отключён")
+            self.chest_auto_status_var.set("Автосбор сундуков отключён в этом режиме")
+            self.start_button.configure(text="АВТОКЛИКЕР РАБОТАЕТ")
+
+        self.root.iconify()
+        if run_clicker:
+            threading.Thread(
+                target=self._click_worker,
+                args=(self.target, interval_ms, self.cdp_port),
+                name="TappoClickWorker", daemon=True,
+            ).start()
+        if run_collector:
+            self.auto_chest_thread = threading.Thread(
+                target=self._auto_chest_worker, name="TappoChestCollector", daemon=True
+            )
+            self.auto_chest_thread.start()
+
+    def _queue_chest_status(self, message: str) -> None:
+        try:
+            self.root.after(0, self._set_chest_status, message)
+        except tk.TclError:
+            pass
+
+    def _set_chest_status(self, message: str) -> None:
+        if not self.closing:
+            self.chest_auto_status_var.set(message)
+
+    def _auto_chest_worker(self) -> None:
+        """Run chest collection without moving the system cursor."""
+        if IS_WINDOWS:
+            # Keep the computer awake while chest monitoring runs, but do not
+            # force the display to stay on in farm-only mode.
+            kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        try:
+            self._auto_chest_loop()
+        finally:
+            if IS_WINDOWS:
+                kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+
+    def _auto_chest_loop(self) -> None:
+        """Open only Tappo's own ready chest buttons after a fresh balance check."""
+        attempts = {"lower": 0, "upper": 0}
+        last_attempt = {"lower": 0.0, "upper": 0.0}
+        pending = {}
+        ready_since = {"lower": None, "upper": None}
+        last_status = ""
+
+        def report(message: str) -> None:
+            nonlocal last_status
+            if message != last_status:
+                last_status = message
+                lowered = message.casefold()
+                if "ошибка" in lowered or "отклонил попытку" in lowered:
+                    write_launch_log("Автосбор: " + message)
+                self._queue_chest_status(message)
+
+        while not self.stop_event.is_set():
+            # CDP talks to the original WebView2 directly. The overlay does not
+            # need to own the foreground window for state reads or chest actions.
+            try:
+                port, state, error = tappo_cdp.find_tappo_state(self.launch_cdp_port)
+            except Exception as exc:
+                report("Автосбор ждёт соединения с Tappo · " + str(exc)[:100])
+                self.stop_event.wait(AFK_POLL_SECONDS)
+                continue
+            if state is None:
+                ready_since["lower"] = None
+                ready_since["upper"] = None
+                report("Автосбор ждёт CDP: " + (error or "нет связи"))
+                self.stop_event.wait(AFK_POLL_SECONDS)
+                continue
+            if not state.get("logged_in"):
+                ready_since["lower"] = None
+                ready_since["upper"] = None
+                report("Автосбор приостановлен · войди в оригинальный Wuwa Tappo")
+                self.stop_event.wait(AFK_POLL_SECONDS)
+                continue
+
+            balance = state.get("balance")
+            consumed = state.get("consumed_clicks")
+            now = time.monotonic()
+            opened_this_pass = False
+            confirmed_this_pass = False
+            ready_sides = []
+            pending_waiting = False
+
+            # Never dispatch a second chest click while the previous one is still
+            # awaiting confirmation. This avoids overlapping reward requests.
+            for pending_side, pending_info in list(pending.items()):
+                pending_chest = state.get(f"{pending_side}_chest") or {}
+                pending_state = pending_chest.get("state")
+                confirmed = pending_state in {"countdown", "waiting-button"}
+                if (not confirmed and isinstance(consumed, int) and
+                        isinstance(pending_info.get("consumed"), int) and
+                        consumed >= pending_info["consumed"] + CHEST_CLICK_COST):
+                    confirmed = True
+                if confirmed:
+                    pending.pop(pending_side, None)
+                    attempts[pending_side] = 0
+                    last_attempt[pending_side] = 0.0
+                    report(f"{self._side_title(pending_side)} открыт · Tappo подтвердил перезапуск таймера")
+                    confirmed_this_pass = True
+                elif now - pending_info["at"] < CHEST_CONFIRM_SECONDS:
+                    pending_waiting = True
+                else:
+                    # No confirmation: the 10-second per-slot retry lock has
+                    # elapsed, so the same still-ready slot may be tried again.
+                    pending.pop(pending_side, None)
+
+            if confirmed_this_pass:
+                self.stop_event.wait(AFK_POLL_SECONDS)
+                continue
+            if pending_waiting:
+                report("Проверяю, принял ли Tappo открытие сундука")
+                self.stop_event.wait(AFK_POLL_SECONDS)
+                continue
+
+            for side in ("lower", "upper"):
+                chest = state.get(f"{side}_chest") or {}
+                chest_state = chest.get("state")
+                if chest_state == "ready":
+                    ready_sides.append(side)
+                    if ready_since[side] is None:
+                        ready_since[side] = now
+                else:
+                    ready_since[side] = None
+
+                if chest_state != "ready":
+                    if chest_state in {"countdown", "waiting-button"}:
+                        attempts[side] = 0
+                        last_attempt[side] = 0.0
+                    continue
+
+                if ready_since[side] is None or now - ready_since[side] < CHEST_READY_GRACE_SECONDS:
+                    report(f"{self._side_title(side)} готов · жду подтверждения Tappo")
+                    continue
+                if attempts[side] >= CHEST_MAX_ATTEMPTS:
+                    continue
+                if now - last_attempt[side] < CHEST_RETRY_SECONDS:
+                    continue
+                if not isinstance(balance, int) or isinstance(balance, bool):
+                    report("Сундук готов · не удалось прочитать баланс кликов")
+                    continue
+                if balance < CHEST_CLICK_COST:
+                    if self.active_mode == MODE_FARM_ONLY:
+                        report(f"Сундук готов · баланс ниже {CHEST_CLICK_COST:,}; жду пополнения".replace(",", " "))
+                    else:
+                        report(f"Сундук готов · коплю клики: нужно {CHEST_CLICK_COST:,}".replace(",", " "))
+                    continue
+
+                try:
+                    result = tappo_cdp.click_ready_chest(port, CHEST_DOM_SIDE[side], CHEST_CLICK_COST)
+                except Exception as exc:
+                    report("Автосбор: ошибка подключения к Tappo · " + str(exc)[:100])
+                    continue
+
+                result_status = result.get("status")
+                if result_status == "clicked":
+                    attempts[side] += 1
+                    last_attempt[side] = now
+                    pending[side] = {"at": now, "consumed": consumed}
+                    report(f"Отправил нажатие: {self._side_title(side)} · проверяю результат ({attempts[side]}/{CHEST_MAX_ATTEMPTS})")
+                    opened_this_pass = True
+                    break
+                if result_status == "low_balance":
+                    actual = result.get("balance")
+                    shown = self._format_number(actual)
+                    report(f"Недостаточно кликов для сундука · сейчас {shown}, нужно {CHEST_CLICK_COST}")
+                elif result_status in {"cooldown", "no_button", "disabled", "button_hidden", "hidden"}:
+                    report(f"Жду штатную кнопку Tappo · {self._side_title(side)}")
+                elif result_status == "not_logged_in":
+                    report("Автосбор приостановлен · Tappo просит войти в аккаунт")
+                elif result_status == "no_balance":
+                    report("Автосбор ждёт, пока Tappo покажет баланс кликов")
+                elif result_status == "page_error":
+                    report("Tappo отклонил попытку · " + str(result.get("error", "ошибка страницы"))[:100])
+                else:
+                    report("Автосбор: кнопка пока недоступна · " + str(result_status or "неизвестное состояние"))
+
+            if opened_this_pass or confirmed_this_pass:
+                pass
+            elif pending:
+                report("Проверяю, принял ли Tappo открытие сундука")
+            elif last_status == "":
+                report("Автосбор включён · ожидаю готовности сундуков")
+            elif ready_sides and all(
+                    attempts[side] >= CHEST_MAX_ATTEMPTS for side in ready_sides):
+                report("Автооткрытие приостановлено · Tappo не подтвердил открытие после 5 попыток")
+            elif not ready_sides:
+                if isinstance(balance, int) and balance < CHEST_CLICK_COST:
+                    if self.active_mode == MODE_FARM_ONLY:
+                        report("Автофарм ждёт баланс 1 000 · автокликер выключен")
+                    else:
+                        report("Фарм кликов работает · коплю 1 000 для следующего сундука")
+                elif self.active_mode == MODE_FARM_ONLY:
+                    report("Автофарм работает · ожидаю готовности сундуков · курсор свободен")
+                else:
+                    report("Автофарм и автокликер работают · ожидаю готовности сундуков")
+
+            self.stop_event.wait(AFK_POLL_SECONDS)
+
+        report("Автосбор сундуков остановлен")
+
+    @staticmethod
+    def _side_title(side: str) -> str:
+        return "нижний сундук" if side == "lower" else "верхний сундук"
+
+    def _click_worker(self, target: Optional[tuple[int, int]], interval_ms: int,
+                      cdp_port: Optional[int]) -> None:
+        """Run the autoclicker while the chest collector runs in its own thread.
+
+        When a screen point is configured, ordinary Windows clicks are tried first.
+        The CDP pet click is an automatic backup if Tappo's cumulative click counter
+        does not advance. With no configured point, CDP is used from the start.
+        """
+        interval_s = interval_ms / 1000.0
+        next_click = time.perf_counter() + 0.6
+        next_process_check = 0.0
+        next_cdp_retry = 0.0
+        tappo_running = False
+        count = 0
+        session = None
+        current_port = cdp_port
+        backend = "screen" if target is not None else "cdp"
+        physical_attempts = 0
+        baseline_clicks = None
+        verify_started = time.perf_counter()
+        initial_state = self.cdp_state if isinstance(self.cdp_state, dict) else {}
+        initial_clicks = initial_state.get("current_clicks")
+        if isinstance(initial_clicks, int) and not isinstance(initial_clicks, bool):
+            baseline_clicks = initial_clicks
+        try:
+            if IS_WINDOWS:
+                kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            while not self.stop_event.is_set():
+                now = time.perf_counter()
+                if now >= next_process_check:
+                    tappo_running = is_tappo_running()
+                    next_process_check = now + 1.0
+                    if not tappo_running:
+                        status = "Пауза · оригинальный Wuwa Tappo не запущен"
+                    elif backend == "screen":
+                        status = "Автокликер работает · проверяю, засчитывает ли Tappo физические клики"
+                    else:
+                        status = "Автокликер работает через CDP · положение чибика обновляется автоматически"
+                    try:
+                        self.root.after(0, self._set_click_status, status)
+                    except tk.TclError:
+                        break
+                if not tappo_running:
+                    if session is not None:
+                        session.close()
+                        session = None
+                    next_click = time.perf_counter() + interval_s
+                    if self.stop_event.wait(0.2):
+                        break
+                    continue
+
+                delay = next_click - time.perf_counter()
+                if delay > 0 and self.stop_event.wait(delay):
+                    break
+                if self.stop_event.is_set():
+                    break
+                if not is_tappo_running():
+                    next_process_check = 0.0
+                    continue
+
+                screen_click_sent = False
+                if backend == "screen":
+                    try:
+                        if target is None:
+                            raise RuntimeError("Резервная экранная точка не выбрана.")
+                        if not user32.SetCursorPos(target[0], target[1]):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        send_left_click()
+                        screen_click_sent = True
+                        physical_attempts += 1
+                    except Exception as exc:
+                        backend = "cdp"
+                        verify_started = time.perf_counter()
+                        self.root.after(0, self._set_click_status,
+                                        "Физический клик недоступен · перехожу на CDP: " + str(exc)[:75])
+
+                    if backend == "screen":
+                        current_state = self.cdp_state if isinstance(self.cdp_state, dict) else {}
+                        current_clicks = current_state.get("current_clicks")
+                        if (isinstance(current_clicks, int) and not isinstance(current_clicks, bool)
+                                and baseline_clicks is None):
+                            # CDP may be connected after a physical-only clicker
+                            # has already started. Establish a fresh baseline now.
+                            baseline_clicks = current_clicks
+                            physical_attempts = 0
+                            verify_started = time.perf_counter()
+                        elapsed = time.perf_counter() - verify_started
+                        if should_fallback_to_cdp(
+                            True, physical_attempts, baseline_clicks, current_clicks, elapsed
+                        ):
+                            backend = "cdp"
+                            self.root.after(0, self._set_click_status,
+                                            "Tappo не засчитал физические клики · автоматически включаю CDP")
+                        elif elapsed >= PHYSICAL_CLICK_VERIFY_SECONDS and physical_attempts >= PHYSICAL_CLICK_MIN_ATTEMPTS:
+                            if isinstance(current_clicks, int) and not isinstance(current_clicks, bool):
+                                if baseline_clicks is None or current_clicks > baseline_clicks:
+                                    baseline_clicks = current_clicks
+                                    physical_attempts = 0
+                                    verify_started = time.perf_counter()
+                
+                if backend == "cdp" and not screen_click_sent:
+                    if session is None:
+                        if time.perf_counter() < next_cdp_retry:
+                            if self.stop_event.wait(0.2):
+                                break
+                            continue
+                        try:
+                            found_port, state, error = tappo_cdp.find_tappo_state(self.launch_cdp_port, timeout=8.0)
+                            if state is None or not state.get("logged_in") or found_port is None:
+                                raise tappo_cdp.CDPError(error or "Tappo ещё не готов к CDP-кликам")
+                            current_port = found_port
+                            session = tappo_cdp.TappoSession(current_port, timeout=5.0)
+                            session.connect()
+                            self.root.after(0, self._set_click_status,
+                                            "Автокликер перешёл на CDP · курсор не перемещается · чибик отслеживается")
+                        except Exception as exc:
+                            write_launch_log("Ошибка подключения CDP-резерва: " + str(exc))
+                            if session is not None:
+                                session.close()
+                                session = None
+                            next_cdp_retry = time.perf_counter() + 2.0
+                            self.root.after(0, self._set_click_status,
+                                            "CDP-резерв ждёт восстановления связи · " + str(exc)[:85])
+                            next_click = time.perf_counter() + interval_s
+                            continue
+                    try:
+                        click_result = session.click_pet()
+                        if count == 0 or count % 20 == 0:
+                            self.root.after(0, self._set_click_status,
+                                            "Автокликер через CDP · " + str(click_result.get("selector", ".pet-dock")))
+                    except Exception as exc:
+                        write_launch_log("Ошибка CDP-клика: " + str(exc))
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                        session = None
+                        next_cdp_retry = time.perf_counter() + 2.0
+                        self.root.after(0, self._set_click_status,
+                                        "CDP-клик не прошёл · переподключаюсь: " + str(exc)[:85])
+                        next_click = time.perf_counter() + interval_s
+                        continue
+
+                count += 1
+                try:
+                    self.root.after(0, self._update_session_count, count)
+                except tk.TclError:
+                    break
+                next_click += interval_s
+                now = time.perf_counter()
+                if next_click < now - interval_s:
+                    next_click = now + interval_s
+        except Exception as exc:
+            try:
+                self.root.after(0, self._worker_error, str(exc))
+            except tk.TclError:
+                pass
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            if IS_WINDOWS:
+                kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+
+    def _set_click_status(self, message: str) -> None:
+        if not self.closing:
+            self.status_var.set(message)
+
+    def _update_session_count(self, count: int) -> None:
+        if not self.closing:
+            self.click_count = count
+            self.session_count_var.set(f"Отправлено Companion: {count:,}".replace(",", " "))
+
+    def _worker_error(self, details: str) -> None:
+        if not self.closing:
+            write_launch_log("Ошибка AFK-фарма: " + str(details))
+            self.stop(show_message=False)
+            messagebox.showerror("Ошибка AFK-фарма", details, parent=self.root)
+
+    def _hotkey_worker(self, modifiers: int, virtual_key: int) -> None:
+        self.hotkey_thread_id = int(kernel32.GetCurrentThreadId())
+        msg = MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+        registered = bool(user32.RegisterHotKey(None, HOTKEY_ID, modifiers, virtual_key))
+        self.hotkey_registered = registered
+        self.hotkey_ready.set()
+        if not registered:
+            return
+        try:
+            while True:
+                result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if result <= 0:
+                    break
+                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                    try:
+                        self.root.after(0, self.stop)
+                    except tk.TclError:
+                        break
+        finally:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+
+    def stop(self, show_message: bool = True) -> None:
+        self.stop_event.set()
+        if self.hotkey_thread_id is not None and IS_WINDOWS:
+            user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
+            self.hotkey_thread_id = None
+        if self.hotkey_thread is not None and self.hotkey_thread.is_alive():
+            self.hotkey_thread.join(timeout=0.5)
+        self.hotkey_registered = False
+        if not self.running:
+            return
+        self.running = False
+        self.status_var.set("Работа Companion остановлена")
+        self.chest_auto_status_var.set(
+            "Автосбор сундуков остановлен" if self.active_mode != MODE_CLICKER_ONLY
+            else "Автосбор отключён в последнем режиме"
+        )
+        self.start_button.configure(state="normal")
+        self.stop_button.configure(state="disabled")
+        self._update_target_controls()
+        self._on_mode_change()
+        self.hotkey_var.set(f"{self.hotkey_display_var.get()} — глобальная остановка Companion")
+        if not self.closing:
+            self.root.deiconify()
+            self.root.lift()
+
+    def close(self) -> None:
+        self.closing = True
+        self.stop_event.set()
+        self.cdp_stop.set()
+        if self.hotkey_thread_id is not None and IS_WINDOWS:
+            user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
+            self.hotkey_thread_id = None
+        unload_private_fonts(getattr(self, "private_font_paths", []))
+        # Once this run is about to end, its current folder becomes an archive.
+        # Keep nine older archives so the just-finished session brings the total
+        # back to the configured maximum of ten. The current folder is excluded.
+        prune_archived_log_sessions(
+            current_session_id=_LOG_SESSION_ID,
+            max_archived=MAX_ARCHIVED_LOG_SESSIONS - 1,
+        )
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    CompanionApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
