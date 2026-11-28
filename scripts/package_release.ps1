@@ -40,7 +40,7 @@ Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $sourceZip -Compr
 $patchStage = Join-Path $dist "WuwaTappo_Companion_v$Version`_Update"
 New-Item -ItemType Directory -Path $patchStage -Force | Out-Null
 $patchItems = @(
-    'assets', 'fonts', 'icon.ico',
+    'assets', 'fonts', 'icon.png', 'icon.ico',
     'wuwa_tappo_companion.py', 'tappo_cdp.py', 'localization.py', 'update_checker.py', 'VERSION.txt',
     'README_RU.txt', 'README.md', 'CHANGELOG_RU.txt', 'PATCH_INSTRUCTIONS_RU.txt',
     'tests/test_update_checker.py', 'tests/test_rounded_surfaces.py',
