@@ -276,13 +276,14 @@ class UiPreferenceTests(unittest.TestCase):
             root=object(),
             _refresh_tappo_launch_controls=Mock(),
         )
+        fake.dialogs = SimpleNamespace(showwarning=Mock(), askyesno=Mock())
         fake._stale_legacy_cdp_entries = lambda entries=None: app.CompanionApp._stale_legacy_cdp_entries(fake, entries)
         active = [{"hive": "HKLM", "value": "--remote-debugging-port=45678"}]
         with patch.object(app, "is_tappo_running", return_value=False):
             with patch.object(app.tappo_cdp, "find_legacy_cdp_entries", return_value=active):
-                with patch.object(app.messagebox, "showwarning") as warning:
-                    with patch.object(app.messagebox, "askyesno") as askyesno:
-                        app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+                app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+        warning = fake.dialogs.showwarning
+        askyesno = fake.dialogs.askyesno
         warning.assert_called_once()
         self.assertEqual(warning.call_args.args[0], "Очистка пока недоступна")
         askyesno.assert_not_called()
@@ -294,10 +295,11 @@ class UiPreferenceTests(unittest.TestCase):
             launch_cdp_port=None,
             root=object(),
         )
+        fake.dialogs = SimpleNamespace(showwarning=Mock())
         with patch.object(app, "is_tappo_running", return_value=True):
-            with patch.object(app.messagebox, "showwarning") as warning:
-                with patch.object(app.tappo_cdp, "find_legacy_cdp_entries") as find_entries:
-                    app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+            with patch.object(app.tappo_cdp, "find_legacy_cdp_entries") as find_entries:
+                app.CompanionApp.cleanup_legacy_cdp_setup(fake)
+        warning = fake.dialogs.showwarning
         warning.assert_called_once()
         self.assertEqual(warning.call_args.args[0], "Очистка пока недоступна")
         find_entries.assert_not_called()

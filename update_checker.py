@@ -249,6 +249,7 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             "VERSION.txt",
             "wuwa_tappo_companion.py",
             "tappo_cdp.py",
+            "localization.py",
             "update_checker.py",
             "scripts/auto_update.ps1",
         }

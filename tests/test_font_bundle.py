@@ -27,6 +27,7 @@ class FontBundleTests(unittest.TestCase):
         script = (ROOT / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("'assets', 'fonts'", script)
         self.assertGreaterEqual(script.count("'fonts'"), 2)
+        self.assertIn("'localization.py'", script)
 
 
 if __name__ == "__main__":

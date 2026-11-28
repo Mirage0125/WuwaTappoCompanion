@@ -32,10 +32,11 @@ from ctypes import wintypes
 from typing import Iterable, Optional
 
 import tappo_cdp
+from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.6.8"
+VERSION = "1.6.9"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1119,7 +1120,13 @@ class RoundedButton(tk.Canvas):
                  font=("Georgia", 10), number_font=None, padx=14, pady=8, radius=13, state="normal",
                  disabledforeground=None, cursor="hand2", anchor="center", outline=None,
                  outside=None, **kwargs):
-        self._text = str(text)
+        try:
+            self._translator = getattr(parent.winfo_toplevel(), "_companion_translate", None)
+        except (tk.TclError, AttributeError):
+            self._translator = None
+        if not callable(self._translator):
+            self._translator = lambda value: str(value)
+        self._text = self._translator(text)
         self._textvariable = textvariable
         self._command = command
         self._fill = bg
@@ -1233,7 +1240,7 @@ class RoundedButton(tk.Canvas):
             if key not in custom:
                 canvas_options[key] = value
             elif key == "text":
-                self._text = str(value)
+                self._text = self._translator(value)
             elif key == "textvariable":
                 self._textvariable = value
                 if value is not None:
@@ -1290,9 +1297,34 @@ class RoundedButton(tk.Canvas):
         return custom_values[key] if key in custom_values else super().cget(key)
 
 
+class CompanionDialogs:
+    """Drop-in messagebox-style API backed by Companion's themed modal."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def showerror(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("error", title, message, parent=parent)
+
+    def showwarning(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("warning", title, message, parent=parent)
+
+    def showinfo(self, title, message, parent=None, **_kwargs):
+        return self.app._show_companion_dialog("info", title, message, parent=parent)
+
+    def askyesno(self, title, message, parent=None, default=None, **_kwargs):
+        return self.app._show_companion_dialog(
+            "question", title, message, parent=parent, default=default
+        )
+
+
 class CompanionApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        self.locale = "ru"
+        self._localized_vars: list[LocalizedStringVar] = []
+        self.dialogs = CompanionDialogs(self)
+        self.root._companion_translate = self._t
         self.session_helper_diagnostics: list[tuple[Path, Path]] = []
         self._log_refresh_after_id = None
         activate_log_session()
@@ -1327,13 +1359,13 @@ class CompanionApp:
         self.cdp_state: Optional[dict] = None
         self.cdp_logged_in = False
         self.chest_timers = tappo_cdp.ChestTimerCache()
-        self.cdp_status_var = tk.StringVar(value="Запусти Wuwa Tappo кнопкой в Companion")
-        self.balance_var = tk.StringVar(value="—")
+        self.cdp_status_var = self._localized_var("Запусти Wuwa Tappo кнопкой в Companion")
+        self.balance_var = self._localized_var("—")
         self.live_clicks_var = tk.StringVar(value="—")
-        self.synced_clicks_var = tk.StringVar(value="Синхронизировано: — · Списано: —")
-        self.lower_chest_var = tk.StringVar(value="Нет данных")
-        self.upper_chest_var = tk.StringVar(value="Нет данных")
-        self.cdp_updated_var = tk.StringVar(value="Для баланса и таймеров запусти Tappo через Companion")
+        self.synced_clicks_var = self._localized_var("Синхронизировано: — · Списано: —")
+        self.lower_chest_var = self._localized_var("Нет данных")
+        self.upper_chest_var = self._localized_var("Нет данных")
+        self.cdp_updated_var = self._localized_var("Для баланса и таймеров запусти Tappo через Companion")
         self.launch_tappo_button = None
         self.select_tappo_button = None
         self.legacy_cleanup_button = None
@@ -1355,26 +1387,26 @@ class CompanionApp:
 
         self.interval_var = tk.StringVar(value=str(DEFAULT_INTERVAL_MS))
         self.mode_var = tk.StringVar(value=MODE_BOTH)
-        self.mode_hint_var = tk.StringVar(value="Обе функции работают параллельно. Курсор занят автокликером.")
+        self.mode_hint_var = self._localized_var("Обе функции работают параллельно. Курсор занят автокликером.")
         self.active_mode = MODE_BOTH
         self.mode_buttons = []
-        self.target_var = tk.StringVar(value="Точка не выбрана")
+        self.target_var = self._localized_var("Точка не выбрана")
         self.cdp_port: Optional[int] = None
         self.target_select_button = None
         self.target_clear_button = None
-        self.tappo_state_var = tk.StringVar(value="Проверяю Wuwa Tappo…")
+        self.tappo_state_var = self._localized_var("Проверяю Wuwa Tappo…")
         self.clicks_var = tk.StringVar(value="—")
-        self.profile_var = tk.StringVar(value="Войдите в WuwaTappo")
-        self.updated_var = tk.StringVar(value="Ожидание файла кликов")
-        self.status_var = tk.StringVar(value="AFK-фарм остановлен")
-        self.session_count_var = tk.StringVar(value="Отправлено Companion: 0")
-        self.chest_auto_status_var = tk.StringVar(value="Автосбор сундуков не запущен")
+        self.profile_var = self._localized_var("Войдите в WuwaTappo")
+        self.updated_var = self._localized_var("Ожидание файла кликов")
+        self.status_var = self._localized_var("AFK-фарм остановлен")
+        self.session_count_var = self._localized_var("Отправлено Companion: 0")
+        self.chest_auto_status_var = self._localized_var("Автосбор сундуков не запущен")
         self.hotkey_key = "End"
         self.hotkey_vk = VK_END
         self.hotkey_modifiers = 0
         self.hotkey_display_var = tk.StringVar(value="End")
-        self.hotkey_summary_var = tk.StringVar(value="Клавиша End")
-        self.hotkey_var = tk.StringVar(value="End — глобальная остановка AFK-фарма")
+        self.hotkey_summary_var = self._localized_var("Клавиша End")
+        self.hotkey_var = self._localized_var("End — глобальная остановка AFK-фарма")
         self.nav_icon_cache: dict[tuple[str, str, str], tk.PhotoImage] = {}
         self.toolbar_icon_cache: dict[tuple[str, str], tk.PhotoImage] = {}
         self.require_tappo_var = tk.BooleanVar(value=True)
@@ -1391,7 +1423,7 @@ class CompanionApp:
         self.autostart_command: Optional[str] = None
         self.auto_farm_start_pending = False
         self.auto_farm_start_scheduled = False
-        self.update_check_status_var = tk.StringVar(value="Автопроверка при запуске")
+        self.update_check_status_var = self._localized_var("Автопроверка при запуске")
         self._manual_update_check_busy = False
         self.manual_update_button = None
         self.auto_install_updates_switch = None
@@ -1455,6 +1487,9 @@ class CompanionApp:
         base_font = options.get("font", self._ui_font(10))
         variable = options.get("textvariable")
         static_text = options.get("text", "")
+        if isinstance(static_text, str):
+            static_text = self._t(static_text)
+            options["text"] = static_text
 
         def current_text() -> str:
             if variable is not None:
@@ -1485,6 +1520,129 @@ class CompanionApp:
                 pass
         return label
 
+    def _show_companion_dialog(
+        self,
+        kind: str,
+        title: str,
+        message: str,
+        *,
+        parent=None,
+        default=None,
+    ):
+        """Show a borderless modal window that matches the Companion interface."""
+        owner = parent or self.root
+        try:
+            if not owner.winfo_exists():
+                owner = self.root
+        except (tk.TclError, AttributeError):
+            owner = self.root
+
+        p = self.palette or self._palette()
+        dialog = tk.Toplevel(owner)
+        dialog.transient(owner)
+        dialog._companion_translate = self._t
+        dialog.overrideredirect(True)
+        dialog.configure(bg=p["shell"])
+        dialog.resizable(False, False)
+
+        outer = tk.Frame(dialog, bg=p["shell"], padx=2, pady=2)
+        outer.pack(fill="both", expand=True)
+        card = RoundedFrame(
+            outer, fill=p["panel"], outside=p["shell"], outline=p["outline"],
+            radius=20, padx=0, pady=0, border_width=UI_OUTLINE_WIDTH,
+        )
+        card.pack(fill="both", expand=True)
+
+        accent = p["error"] if kind == "error" else p["warning"] if kind == "warning" else p["accent"]
+        symbol = "!" if kind in {"error", "warning"} else "?" if kind == "question" else "i"
+        header = tk.Frame(card, bg=p["header"], padx=18, pady=12)
+        header.pack(fill="x")
+        tk.Label(
+            header, text=symbol, bg=accent, fg=p["button"], width=2, height=1,
+            font=self._ui_font(12, "bold"), relief="flat",
+        ).pack(side="left", padx=(0, 10))
+        self._smart_label(
+            header, text=str(title), bg=p["header"], fg=p["text"],
+            font=self._ui_font(13, "bold"), anchor="w", justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Button(
+            header, text="×", command=lambda: finish(False if kind == "question" else None),
+            bg=p["header"], fg=p["muted"], activebackground=p["accent"],
+            activeforeground=p["button"], relief="flat", bd=0, highlightthickness=0,
+            font=("Segoe UI", 16, "bold"), cursor="hand2", padx=5,
+        ).pack(side="right")
+
+        body = tk.Frame(card, bg=p["panel"], padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+        clean_message = str(message or "")
+        self._smart_label(
+            body, text=clean_message, bg=p["panel"], fg=p["text"],
+            font=self._ui_font(10), justify="left", anchor="w",
+            wraplength=410,
+        ).pack(fill="x", expand=True, anchor="w")
+
+        result = {"value": False}
+        def finish(value):
+            result["value"] = value
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+        buttons = tk.Frame(body, bg=p["panel"])
+        buttons.pack(fill="x", pady=(17, 0))
+        if kind == "question":
+            affirmative = RoundedButton(
+                buttons, text="Да", command=lambda: finish(True),
+                bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
+                outside=p["panel"], outline=p["accent_edge"], radius=11,
+                padx=20, pady=7, font=self._ui_font(9, "bold"),
+            )
+            negative = RoundedButton(
+                buttons, text="Нет", command=lambda: finish(False),
+                bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"],
+                outside=p["panel"], outline=p["outline"], radius=11,
+                padx=20, pady=7, font=self._ui_font(9, "bold"),
+            )
+            negative.pack(side="right", padx=(8, 0))
+            affirmative.pack(side="right")
+            default_is_no = str(default).casefold() in {"no", "cancel"}
+            default_button = negative if default_is_no else affirmative
+            dialog.bind("<Return>", lambda _event: finish(not default_is_no))
+        else:
+            okay = RoundedButton(
+                buttons, text="ОК", command=lambda: finish(None),
+                bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"],
+                outside=p["panel"], outline=p["accent_edge"], radius=11,
+                padx=24, pady=7, font=self._ui_font(9, "bold"),
+            )
+            okay.pack(side="right")
+            default_button = okay
+            dialog.bind("<Return>", lambda _event: finish(None))
+
+        dialog.bind("<Escape>", lambda _event: finish(False if kind == "question" else None))
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False if kind == "question" else None))
+        dialog.update_idletasks()
+        width = 480
+        message_lines = sum(max(1, (len(line) + 60) // 61) for line in clean_message.splitlines()) or 1
+        height = min(440, max(190, 145 + message_lines * 21))
+        try:
+            owner.update_idletasks()
+            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - width) // 2)
+            y = owner.winfo_rooty() + max(0, (owner.winfo_height() - height) // 2)
+        except tk.TclError:
+            x = y = 100
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.lift()
+        dialog.grab_set()
+        default_button.focus_set()
+        dialog.wait_window()
+        return result["value"] if kind == "question" else None
+
     def _theme_asset_key(self) -> str:
         """The interface is fixed to the single supported light appearance."""
         return "white"
@@ -1510,6 +1668,30 @@ class CompanionApp:
                 file=str(app_resource_path(f"assets/{filename}"))
             )
         return self.toolbar_icon_cache[key]
+
+    def _t(self, value: object) -> str:
+        return translate_text(value, self.locale)
+
+    def _localized_var(self, value: str) -> LocalizedStringVar:
+        variable = LocalizedStringVar(master=self.root, value=value, translator=self._t)
+        self._localized_vars.append(variable)
+        return variable
+
+    def _restore_running_controls(self) -> None:
+        if not self.running or not hasattr(self, "start_button"):
+            return
+        labels = {
+            MODE_BOTH: "АВТОФАРМ + АВТОКЛИКЕР РАБОТАЮТ",
+            MODE_FARM_ONLY: "АВТОФАРМ РАБОТАЕТ · КУРСОР СВОБОДЕН",
+            MODE_CLICKER_ONLY: "АВТОКЛИКЕР РАБОТАЕТ",
+        }
+        self.start_button.configure(text=self._t(labels.get(self.active_mode, labels[MODE_BOTH])), state="disabled")
+        self.stop_button.configure(state="normal")
+        if getattr(self, "interval_spin", None) is not None:
+            self.interval_spin.configure(state="disabled")
+        for radio in getattr(self, "mode_buttons", []):
+            radio.configure(state="disabled")
+        self._update_target_controls()
 
     def _palette(self) -> dict[str, str]:
         return self.THEMES["Основная белая тема"]
@@ -1610,6 +1792,7 @@ class CompanionApp:
             scrollregion=self.content_canvas.bbox("all")))
         self.content_canvas.bind("<Configure>", lambda e: self.content_canvas.itemconfigure(
             self.content_window, width=e.width))
+        self.root.unbind_all("<MouseWheel>")
         self.root.bind_all("<MouseWheel>", self._on_content_wheel)
 
         # Build each page once. Hidden pages retain live widget references for worker callbacks.
@@ -1629,6 +1812,8 @@ class CompanionApp:
         self._update_target_controls()
         self._on_mode_change()
         self._refresh_tappo_launch_controls()
+        if self.running:
+            self._restore_running_controls()
 
     def _panel(self, parent, *, bg: Optional[str] = None, padx: int = 15, pady: int = 12,
                outside: Optional[str] = None, radius: int = 23) -> tk.Frame:
@@ -1767,7 +1952,7 @@ class CompanionApp:
         )
         for page, label in entries:
             btn = tk.Button(
-                nav, text=label, image=self._nav_icon(page, False), compound="left",
+                nav, text=self._t(label), image=self._nav_icon(page, False), compound="left",
                 anchor="w", command=lambda p=page: self._show_page(p),
                 bg=p["sidebar"], fg=p["button_text"], activebackground=p["sidebar"],
                 activeforeground=p["button_text"], relief="flat", bd=0, highlightthickness=0,
@@ -2140,7 +2325,7 @@ class CompanionApp:
                                fill=p["button"], outline=p["outline"],
                                width=max(1.0, 1.0 * scale))
             label_x = left + (right - left) * (0.72 if not enabled else 0.28)
-            canvas.create_text(label_x, h / 2, text=switch_state_label(enabled),
+            canvas.create_text(label_x, h / 2, text=self._t(switch_state_label(enabled)),
                                fill=p["button"], font=self._ui_font(8, "bold"),
                                anchor="center")
 
@@ -2221,7 +2406,7 @@ class CompanionApp:
                                             outline=p["outline"], radius=10, padx=3, pady=2)
         language_combo_shell.pack(fill="x", expand=True, padx=(0, 0), pady=2)
         self.language_combo = ttk.Combobox(language_combo_shell, textvariable=self.language_var,
-                                           values=("Русский",), state="readonly", width=14)
+                                           values=("Русский", "English"), state="readonly", width=14)
         self.language_combo.pack(fill="x")
         self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
 
@@ -2337,10 +2522,10 @@ class CompanionApp:
             activebackground=p["accent"], activeforeground=p["button"],
             relief="flat", bd=0,
         )
-        self.log_context_menu.add_command(label="Копировать выделенное", command=self._copy_selected_logs)
-        self.log_context_menu.add_command(label="Копировать всё", command=self._copy_all_logs)
+        self.log_context_menu.add_command(label=self._t("Копировать выделенное"), command=self._copy_selected_logs)
+        self.log_context_menu.add_command(label=self._t("Копировать всё"), command=self._copy_all_logs)
         self.log_context_menu.add_separator()
-        self.log_context_menu.add_command(label="Выделить всё", command=self._select_all_logs)
+        self.log_context_menu.add_command(label=self._t("Выделить всё"), command=self._select_all_logs)
         self.log_text_widget.bind("<Button-3>", self._show_log_context_menu)
         self._refresh_log_page()
 
@@ -2365,6 +2550,9 @@ class CompanionApp:
             bg=p["panel"], fg=p["text"], activebackground=p["panel_alt"], outside=p["accent"], outline=p["outline"],
             padx=int(52 * scale), pady=int(15 * scale), radius=max(13, int(17 * scale)), cursor="hand2", state="disabled")
         self.stop_button.pack(side="left", padx=(int(32 * scale), 0))
+        if self.running:
+            self.start_button.configure(state="disabled")
+            self.stop_button.configure(state="normal")
 
     def _show_page(self, name: str) -> None:
         if name not in getattr(self, "pages", {}):
@@ -2489,7 +2677,7 @@ class CompanionApp:
             self.root.clipboard_append(content)
             self.root.update_idletasks()
         except tk.TclError as exc:
-            messagebox.showerror("Не удалось скопировать логи", str(exc), parent=self.root)
+            self.dialogs.showerror("Не удалось скопировать логи", str(exc), parent=self.root)
         return "break"
 
     def _copy_all_logs(self) -> str:
@@ -2525,7 +2713,7 @@ class CompanionApp:
             else:
                 subprocess.Popen(["xdg-open", str(folder)])
         except Exception as exc:
-            messagebox.showerror("Не удалось открыть папку логов", str(exc), parent=self.root)
+            self.dialogs.showerror("Не удалось открыть папку логов", str(exc), parent=self.root)
 
     def _on_root_configure(self, event=None) -> None:
         """Debounce window resize events before recalculating the automatic UI scale."""
@@ -2613,7 +2801,7 @@ class CompanionApp:
             return
         self.external_tappo_prompted = True
         write_launch_log("Обнаружен Wuwa Tappo, запущенный не через Companion")
-        should_restart = messagebox.askyesno(
+        should_restart = self.dialogs.askyesno(
             "Wuwa Tappo уже запущен",
             "Companion обнаружил Wuwa Tappo, который был запущен самостоятельно.\n\n"
             "В таком режиме Companion не может подключиться к балансу и таймерам.\n\n"
@@ -3097,7 +3285,7 @@ class CompanionApp:
         self._pending_update_archive = None
         self.update_check_status_var.set(message)
         write_launch_log(message)
-        messagebox.showerror(
+        self.dialogs.showerror(
             "Не удалось запустить установщик обновления",
             message + "\n\nЖурнал: " + str(launch_log_path()),
             parent=self.root,
@@ -3163,7 +3351,7 @@ class CompanionApp:
         write_launch_log(
             f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
         )
-        accepted = messagebox.askyesno(
+        accepted = self.dialogs.askyesno(
             "Доступно обновление Wuwa Tappo Companion",
             f"Установлена версия: {VERSION}\n"
             f"Доступна новая версия: {release.version}\n\n"
@@ -3178,7 +3366,7 @@ class CompanionApp:
         except Exception:
             opened = False
         if not opened:
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Страница обновления",
                 "Не удалось автоматически открыть браузер.\n"
                 f"Открой эту страницу вручную:\n{release.url}",
@@ -3235,7 +3423,7 @@ class CompanionApp:
     def cleanup_legacy_cdp_setup(self) -> None:
         """Remove only orphaned legacy CDP values while Tappo is fully closed."""
         if getattr(self, "launch_pending", False) or getattr(self, "launch_cdp_port", None) is not None or is_tappo_running():
-            messagebox.showwarning(
+            self.dialogs.showwarning(
                 "Очистка пока недоступна",
                 "Сейчас Wuwa Tappo запущен или его запуск ещё проверяется.\n\n"
                 "Очистка CDP-записи во время работы Tappo может оборвать подключение. "
@@ -3259,13 +3447,13 @@ class CompanionApp:
                     "В HKLM и HKCU не найдены старые записи WuwaTappo.exe с параметром "
                     "--remote-debugging-port. Ничего удалять не требуется."
                 )
-            messagebox.showinfo(title, details, parent=self.root)
+            self.dialogs.showinfo(title, details, parent=self.root)
             self._refresh_tappo_launch_controls()
             return
 
         lines = [f"{entry['hive']}: {entry['value']}" for entry in entries]
         details = "\n".join(lines)
-        accepted = messagebox.askyesno(
+        accepted = self.dialogs.askyesno(
             "Проверка старой настройки",
             "Найдены следующие параметры WebView2 для WuwaTappo.exe, совпадающие с точным форматом старой настройки Companion:\n\n"
             + details
@@ -3309,7 +3497,7 @@ class CompanionApp:
                     errors.append(f"HKLM: {exc}")
 
         summary = "\n".join(removed + errors) or "Нет изменений."
-        messagebox.showinfo(
+        self.dialogs.showinfo(
             "Результат проверки",
             summary + "\n\nОчистка разрешена только при полностью закрытом Tappo. Если Windows запросила UAC, дождись результата отдельного окна очистки; после этого можно снова запускать Tappo через Companion.",
             parent=self.root,
@@ -3332,7 +3520,7 @@ class CompanionApp:
             return False
         path = Path(selected).expanduser().resolve()
         if not path.is_file() or path.name.casefold() not in TAPPO_EXE_NAMES:
-            messagebox.showerror(
+            self.dialogs.showerror(
                 "Неподходящий файл",
                 "Выбери именно WuwaTappo.exe из папки установленного Wuwa Tappo.",
                 parent=self.root,
@@ -3346,7 +3534,7 @@ class CompanionApp:
                 pass
         self._save_settings()
         if show_confirmation:
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Путь сохранён",
                 "Путь к Wuwa Tappo сохранён. Теперь запускай его кнопкой «Запустить Wuwa Tappo» в Companion.",
                 parent=self.root,
@@ -3370,7 +3558,7 @@ class CompanionApp:
             self.cdp_status_var.set("Ошибка обработчика запуска · " + detail[:110])
             try:
                 self.root.update_idletasks()
-                messagebox.showerror(
+                self.dialogs.showerror(
                     "Ошибка запуска Wuwa Tappo",
                     detail + "\n\nДиагностика сохранена в:" + "\n" + str(launch_log_path()),
                     parent=self.root,
@@ -3391,16 +3579,16 @@ class CompanionApp:
             return
         if not IS_WINDOWS:
             self.cdp_status_var.set("Запуск Tappo доступен только в Windows")
-            messagebox.showerror("Недоступно", "Запуск Wuwa Tappo через Companion поддерживается только в Windows.", parent=self.root)
+            self.dialogs.showerror("Недоступно", "Запуск Wuwa Tappo через Companion поддерживается только в Windows.", parent=self.root)
             return
         write_launch_log("Проверка: Windows; проверяю, не запущен ли Tappo")
         if is_tappo_running() and not close_existing_process_ids:
             if self.launch_cdp_port is not None:
                 self.cdp_status_var.set("Tappo уже запущен через Companion · ожидаю подключения")
-                messagebox.showinfo("Wuwa Tappo уже запущен", "Tappo уже запущен через Companion. Дождись подключения или проверь статус выше.", parent=self.root)
+                self.dialogs.showinfo("Wuwa Tappo уже запущен", "Tappo уже запущен через Companion. Дождись подключения или проверь статус выше.", parent=self.root)
             else:
                 self.cdp_status_var.set("Tappo уже запущен отдельно · подтверди перезапуск")
-                messagebox.showwarning(
+                self.dialogs.showwarning(
                     "Сначала закрой Wuwa Tappo",
                     "Сейчас Tappo уже открыт. Чтобы перезапустить его, используй подтверждение, которое Companion показывает при обнаружении внешнего запуска.",
                     parent=self.root,
@@ -3431,7 +3619,7 @@ class CompanionApp:
         if not helper.is_file():
             self.cdp_status_var.set("Не найден Launch_Tappo_Elevated.ps1 · распакуй архив полностью")
             write_launch_log("Не найден PowerShell-helper: " + str(helper))
-            messagebox.showerror(
+            self.dialogs.showerror(
                 "Не найден компонент запуска",
                 f"В комплекте Companion отсутствует Launch_Tappo_Elevated.ps1. Распакуй полный архив версии {VERSION}.",
                 parent=self.root,
@@ -3502,7 +3690,7 @@ class CompanionApp:
             except (OSError, UnboundLocalError):
                 pass
             write_launch_log("UAC отменён: " + str(exc))
-            messagebox.showinfo("Запуск отменён", str(exc), parent=self.root)
+            self.dialogs.showinfo("Запуск отменён", str(exc), parent=self.root)
             self.cdp_status_var.set("Запуск отменён · Wuwa Tappo не запускался")
             self._refresh_tappo_launch_controls()
             return
@@ -3513,7 +3701,7 @@ class CompanionApp:
             except (OSError, UnboundLocalError):
                 pass
             write_launch_log("Не удалось вызвать PowerShell-helper: " + repr(exc))
-            messagebox.showerror("Не удалось запустить Wuwa Tappo", str(exc), parent=self.root)
+            self.dialogs.showerror("Не удалось запустить Wuwa Tappo", str(exc), parent=self.root)
             self.cdp_status_var.set("Не удалось вызвать helper · " + str(exc)[:100])
             self._refresh_tappo_launch_controls()
             return
@@ -3525,7 +3713,7 @@ class CompanionApp:
                 pass
             detail = f"{type(exc).__name__}: {exc}"
             write_launch_log("Неожиданная ошибка подготовки elevated helper: " + detail)
-            messagebox.showerror("Ошибка подготовки запуска", detail, parent=self.root)
+            self.dialogs.showerror("Ошибка подготовки запуска", detail, parent=self.root)
             self.cdp_status_var.set("Ошибка подготовки запуска · " + detail[:100])
             self._refresh_tappo_launch_controls()
             return
@@ -3557,7 +3745,9 @@ class CompanionApp:
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
             # Do not inherit the old silent-install default. Only a fresh explicit opt-in counts.
             self.auto_install_updates_var.set(data.get("auto_install_updates_opt_in") is True)
-            self.language_var.set("Русский")
+            saved_language = str(data.get("language", "ru")).strip().casefold()
+            self.locale = "en" if saved_language in {"en", "english"} else "ru"
+            self.language_var.set("English" if self.locale == "en" else "Русский")
             saved_key = str(data.get("hotkey_key", "End"))
             try:
                 saved_modifiers = int(data.get("hotkey_modifiers", 0)) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT)
@@ -3589,6 +3779,8 @@ class CompanionApp:
                     self.target_var.set(f"X: {x}    Y: {y}")
         except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
             pass
+        for variable in tuple(self._localized_vars):
+            variable.retranslate()
         if IS_WINDOWS:
             try:
                 registered = read_autostart_command()
@@ -3626,7 +3818,7 @@ class CompanionApp:
                 "auto_farm_on_start": bool(self.auto_farm_on_start_var.get()),
                 "auto_install_updates": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_in": bool(self.auto_install_updates_var.get()),
-                "language": "ru",
+                "language": self.locale,
                 # Keep the legacy config key fixed to light for older builds/tools.
                 "theme": "Основная белая тема",
                 "hotkey_key": self.hotkey_key,
@@ -3648,14 +3840,14 @@ class CompanionApp:
             self.autostart_command = command if requested else None
             self._save_settings()
             if requested:
-                messagebox.showinfo(
+                self.dialogs.showinfo(
                     "Автозапуск включён",
                     "Wuwa Tappo Companion добавлен в автозагрузку Windows. Его состояние можно увидеть в Диспетчере задач → Автозагрузка приложений.",
                     parent=self.root,
                 )
         except Exception as exc:
             self.autostart_var.set(not requested)
-            messagebox.showerror("Не удалось изменить автозапуск", str(exc), parent=self.root)
+            self.dialogs.showerror("Не удалось изменить автозапуск", str(exc), parent=self.root)
 
     def _on_auto_farm_start_change(self) -> None:
         self._save_settings()
@@ -3663,9 +3855,17 @@ class CompanionApp:
             self.auto_farm_start_pending = False
 
     def _on_language_change(self, _event=None) -> None:
-        # Russian is currently the only implemented locale.
-        self.language_var.set("Русский")
+        # Apply the selected locale and rebuild the visible controls.
+        selected = str(self.language_var.get()).strip().casefold()
+        self.locale = "en" if selected in {"en", "english"} else "ru"
+        self.language_var.set("English" if self.locale == "en" else "Русский")
         self._save_settings()
+        for variable in tuple(self._localized_vars):
+            variable.retranslate()
+        self._build_ui()
+        if self.running:
+            self._restore_running_controls()
+        return "break"
 
     def _begin_auto_farm_on_start(self) -> None:
         if self.closing or not self.auto_farm_on_start_var.get():
@@ -3685,7 +3885,7 @@ class CompanionApp:
             )
             return
         if not self.tappo_exe_path or not Path(self.tappo_exe_path).is_file():
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Нужно выбрать Wuwa Tappo",
                 "Для автоматического запуска автофарма сначала выбери файл WuwaTappo.exe. После выбора Companion запустит Tappo и дождётся подключения.",
                 parent=self.root,
@@ -3983,7 +4183,7 @@ class CompanionApp:
 
     def _reset_hotkey(self) -> None:
         if self.running:
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Сначала останови работу",
                 "Горячую клавишу можно менять после остановки Companion.",
                 parent=self.root,
@@ -3993,7 +4193,7 @@ class CompanionApp:
 
     def _choose_hotkey(self) -> None:
         if self.running:
-            messagebox.showinfo("Сначала останови работу",
+            self.dialogs.showinfo("Сначала останови работу",
                 "Горячую клавишу можно менять после остановки Companion.", parent=self.root)
             return
         p = self.palette
@@ -4009,7 +4209,7 @@ class CompanionApp:
         self._smart_label(outer, text="Нажми нужную клавишу или комбинацию",
                  bg=p["panel"], fg=p["text"], font=self._ui_font(12, "bold"),
                  wraplength=330, justify="center").pack(fill="x")
-        capture_var = tk.StringVar(value="Ожидаю нажатие…")
+        capture_var = self._localized_var("Ожидаю нажатие…")
         self._smart_label(outer, textvariable=capture_var, bg=p["panel_alt"], fg=p["button"],
                  font=self._ui_font(16, "bold"), padx=12, pady=12).pack(fill="x", pady=(12, 8))
         self._smart_label(outer, text="Можно использовать Ctrl, Alt или Shift. Esc — отмена.",
@@ -4042,14 +4242,14 @@ class CompanionApp:
 
     def _start_hotkey(self) -> bool:
         if not IS_WINDOWS:
-            messagebox.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
+            self.dialogs.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
             return False
         if self.hotkey_thread is not None and self.hotkey_thread.is_alive():
             if self.hotkey_thread_id is not None:
                 user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
             self.hotkey_thread.join(timeout=1.0)
             if self.hotkey_thread.is_alive():
-                messagebox.showerror("Горячая клавиша занята",
+                self.dialogs.showerror("Горячая клавиша занята",
                     "Предыдущий обработчик горячей клавиши ещё не завершился.", parent=self.root)
                 return False
         self.hotkey_ready.clear()
@@ -4066,7 +4266,7 @@ class CompanionApp:
                 user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
             self.hotkey_thread_id = None
             display = self.hotkey_display_var.get()
-            messagebox.showerror(
+            self.dialogs.showerror(
                 "Не удалось зарегистрировать горячую клавишу",
                 f"Комбинация {display} уже занята другой программой или Windows отказала в регистрации. Выбери другую комбинацию в настройках.",
                 parent=self.root,
@@ -4080,10 +4280,10 @@ class CompanionApp:
         if self.running:
             return
         if not IS_WINDOWS:
-            messagebox.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
+            self.dialogs.showerror("Только Windows", "AFK-фарм доступен в Windows 10/11.", parent=self.root)
             return
         if not self.tappo_running:
-            messagebox.showinfo("Wuwa Tappo не запущен", "Сначала запусти оригинальный Wuwa Tappo.", parent=self.root)
+            self.dialogs.showinfo("Wuwa Tappo не запущен", "Сначала запусти оригинальный Wuwa Tappo.", parent=self.root)
             return
 
         mode = self.mode_var.get()
@@ -4097,14 +4297,14 @@ class CompanionApp:
         # target is selected; CDP remains an optional fallback in that case.
         cdp_ready = isinstance(self.cdp_state, dict) and bool(self.cdp_state.get("logged_in"))
         if mode_requires_cdp(mode) and not cdp_ready:
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Нет подключения к Tappo",
                 "Для автофарма сундуков запусти Wuwa Tappo кнопкой в верхнем блоке Companion и войди в аккаунт. Дождись статуса «Подключено к оригинальному Tappo» и попробуй снова.",
                 parent=self.root,
             )
             return
         if run_clicker and not cdp_ready and self.target is None:
-            messagebox.showinfo(
+            self.dialogs.showinfo(
                 "Нужен способ клика",
                 "Для автокликера без CDP выбери экранную точку на чибике. Либо запусти Tappo кнопкой в Companion — тогда Companion сам найдёт питомца.",
                 parent=self.root,
@@ -4116,7 +4316,7 @@ class CompanionApp:
             try:
                 interval_ms = self._get_interval()
             except ValueError as exc:
-                messagebox.showerror("Некорректный интервал", str(exc), parent=self.root)
+                self.dialogs.showerror("Некорректный интервал", str(exc), parent=self.root)
                 return
         if not self._start_hotkey():
             return
@@ -4712,7 +4912,7 @@ class CompanionApp:
         if not self.closing:
             write_launch_log("Ошибка AFK-фарма: " + str(details))
             self.stop(show_message=False)
-            messagebox.showerror("Ошибка AFK-фарма", details, parent=self.root)
+            self.dialogs.showerror("Ошибка AFK-фарма", details, parent=self.root)
 
     def _hotkey_worker(self, modifiers: int, virtual_key: int) -> None:
         self.hotkey_thread_id = int(kernel32.GetCurrentThreadId())
