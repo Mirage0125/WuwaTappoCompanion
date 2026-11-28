@@ -3037,8 +3037,24 @@ class CompanionApp:
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
             write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
 
+    def _fail_update_installer_start(self, message: str) -> None:
+        """Leave Companion running and stop retry loops when the updater cannot start."""
+        self._update_install_started = False
+        self._update_installer_process = None
+        self._update_installer_ready_path = None
+        self._update_installer_started_at = None
+        self._pending_update_release = None
+        self._pending_update_archive = None
+        self.update_check_status_var.set(message)
+        write_launch_log(message)
+        messagebox.showerror(
+            "Не удалось запустить установщик обновления",
+            message + "\n\nЖурнал: " + str(launch_log_path()),
+            parent=self.root,
+        )
+
     def _poll_update_installer_start(self) -> None:
-        """Keep Companion open until the detached installer proves it has started."""
+        """Keep Companion open until the detached installer passes its preflight."""
         if self.closing:
             return
         process = self._update_installer_process
@@ -3049,28 +3065,14 @@ class CompanionApp:
 
         exit_code = process.poll()
         if exit_code is not None:
-            self._update_install_started = False
-            self._update_installer_process = None
-            self._update_installer_ready_path = None
-            self._update_installer_started_at = None
-            self._pending_update_release = None
-            self._pending_update_archive = None
-            message = f"Установщик обновления завершился до подтверждения запуска (код {exit_code}). Companion оставлен открытым."
-            self.update_check_status_var.set(message)
-            write_launch_log(message)
-            messagebox.showerror(
-                "Не удалось запустить установщик обновления",
-                message + "\n\nЖурнал: " + str(launch_log_path()),
-                parent=self.root,
+            self._fail_update_installer_start(
+                f"Установщик обновления завершился до подтверждения запуска (код {exit_code}). Companion оставлен открытым."
             )
             return
 
         if ready_path.is_file():
-            write_launch_log("PowerShell-установщик подтвердил старт; закрываю Companion для безопасной замены файлов")
-            self._update_installer_process = None
-            self._update_installer_ready_path = None
-            self._update_installer_started_at = None
-            self.root.after(300, self.close)
+            # Give preflight a short second window to catch early script errors.
+            self.root.after(500, self._confirm_update_installer_ready, process)
             return
 
         if time.monotonic() - started_at >= 15.0:
@@ -3079,23 +3081,30 @@ class CompanionApp:
                 process.wait(timeout=2.0)
             except Exception:
                 pass
-            self._update_install_started = False
-            self._update_installer_process = None
-            self._update_installer_ready_path = None
-            self._update_installer_started_at = None
-            self._pending_update_release = None
-            self._pending_update_archive = None
-            message = "PowerShell-установщик не подтвердил запуск за 15 секунд. Companion не закрыт, файлы не должны изменяться."
-            self.update_check_status_var.set(message)
-            write_launch_log(message)
-            messagebox.showerror(
-                "Установщик не запустился",
-                message + "\n\nЖурнал: " + str(launch_log_path()),
-                parent=self.root,
+            self._fail_update_installer_start(
+                "PowerShell-установщик не подтвердил запуск за 15 секунд. Companion не закрыт, файлы не должны изменяться."
             )
             return
 
         self.root.after(150, self._poll_update_installer_start)
+
+    def _confirm_update_installer_ready(self, process: subprocess.Popen) -> None:
+        """Recheck the updater process after the readiness marker before closing the UI."""
+        if self.closing or process is not self._update_installer_process:
+            return
+        exit_code = process.poll()
+        if exit_code is not None:
+            self._fail_update_installer_start(
+                f"Установщик обновления завершился во время проверки готовности (код {exit_code}). Companion оставлен открытым."
+            )
+            return
+        write_launch_log(
+            "PowerShell-установщик прошёл предварительную проверку; закрываю Companion для безопасной замены файлов"
+        )
+        self._update_installer_process = None
+        self._update_installer_ready_path = None
+        self._update_installer_started_at = None
+        self.root.after(300, self.close)
 
     def _show_update_offer(self, release: LatestRelease) -> None:
         """Offer the GitHub release page when automatic installation is disabled."""
