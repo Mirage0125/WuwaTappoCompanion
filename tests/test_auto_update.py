@@ -133,6 +133,17 @@ class AutomaticUpdateTests(unittest.TestCase):
                     opener=self.make_opener(archive, "0" * 64 + "  " + name),
                 )
 
+    def test_update_zip_validator_requires_manual_restart_helper(self):
+        archive = make_update_zip()
+        rebuilt = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(archive), "r") as original:
+            with zipfile.ZipFile(rebuilt, "w", zipfile.ZIP_DEFLATED) as target:
+                for name in original.namelist():
+                    if name != "scripts/restart_companion.ps1":
+                        target.writestr(name, original.read(name))
+        with self.assertRaisesRegex(RuntimeError, "restart_companion.ps1"):
+            updater._validate_update_zip(rebuilt.getvalue(), "1.6.7")
+
     def test_update_zip_validator_requires_localization_module(self):
         archive = make_update_zip()
         rebuilt = io.BytesIO()
