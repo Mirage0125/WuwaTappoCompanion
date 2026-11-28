@@ -2,7 +2,8 @@ name: Build release archives
 on:
   push:
     branches: [main]
-    paths: ['VERSION.txt', '.github/workflows/release.yml']
+    # Publishing is tied to an explicit version bump, not workflow maintenance.
+    paths: ['VERSION.txt']
   workflow_dispatch:
 permissions:
   contents: write
