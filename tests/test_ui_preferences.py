@@ -127,7 +127,7 @@ class UiPreferenceTests(unittest.TestCase):
         self.assertNotIn("InactiveButton.png", source)
         self.assertIn('load_companion_photo("WuwaTappoCompanionLogo.png")', source)
         self.assertIn('load_companion_photo(filename)', source)
-        self.assertIn('logo_holder, text="Companion"', source) is False
+        self.assertNotIn('logo_holder, text="Companion"', source)
         self.assertIn("self.logo_image = logo", source)
         self.assertTrue((asset_parts / "01.b64").is_file())
         self.assertTrue((asset_parts / "10.b64").is_file())
