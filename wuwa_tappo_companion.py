@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -47,6 +47,18 @@ UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 CLICK_XOR_KEY = b"kuro-mc-cumulative-click-v1"
 CLICK_FILE_PATTERN = "cumulative_click_*.dat"
 TAPPO_EXE_NAMES = {"wuwatappo.exe", "wuwa tappo.exe"}
+
+
+def auto_install_updates_enabled_from_settings(data: dict) -> bool:
+    """Require an explicit opt-in; migrate legacy preferences without inheriting v1.7.0 defaults."""
+    if data.get("auto_install_updates_safe_default_migrated") is True:
+        return data.get("auto_install_updates_opt_in") is True
+    # v1.7.0/v1.7.1 wrote this new key even when it had become enabled by
+    # default. Force one fresh opt-in instead of trusting that ambiguous value.
+    if "auto_install_updates_opt_out" in data:
+        return False
+    # Preserve a deliberate opt-in from v1.6.9 and earlier settings formats.
+    return data.get("auto_install_updates_opt_in", data.get("auto_install_updates", False)) is True
 
 DEFAULT_INTERVAL_MS = 100
 MIN_INTERVAL_MS = 20
@@ -1469,8 +1481,8 @@ class CompanionApp:
         self.require_tappo_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=False)
         self.auto_farm_on_start_var = tk.BooleanVar(value=False)
-        # Automatic installation is on by default; only an explicit saved opt-out disables it.
-        self.auto_install_updates_var = tk.BooleanVar(value=True)
+        # Automatic installation must remain off until the user explicitly enables it.
+        self.auto_install_updates_var = tk.BooleanVar(value=False)
         self.language_var = tk.StringVar(value="Русский")
         self.ui_scale = 1.0
         self._auto_scale_after_id = None
@@ -3950,8 +3962,10 @@ class CompanionApp:
             self.interval_var.set(str(interval))
             self.require_tappo_var.set(bool(data.get("require_tappo", True)))
             self.auto_farm_on_start_var.set(bool(data.get("auto_farm_on_start", False)))
-            # Do not inherit the old silent-install default. Only a fresh explicit opt-in counts.
-            self.auto_install_updates_var.set(data.get("auto_install_updates_opt_out") is not True)
+            # v1.7.0 changed the persisted key and accidentally treated missing legacy
+            # settings as permission. Migrate safely and require a fresh opt-in
+            # for settings written by v1.7.0/v1.7.1.
+            self.auto_install_updates_var.set(auto_install_updates_enabled_from_settings(data))
             saved_language = str(data.get("language", "ru")).strip().casefold()
             self.locale = "en" if saved_language in {"en", "english"} else "ru"
             self.language_var.set("English" if self.locale == "en" else "Русский")
@@ -4026,6 +4040,7 @@ class CompanionApp:
                 "auto_install_updates": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_in": bool(self.auto_install_updates_var.get()),
                 "auto_install_updates_opt_out": not bool(self.auto_install_updates_var.get()),
+                "auto_install_updates_safe_default_migrated": True,
                 "language": self.locale,
                 # Keep the legacy config key fixed to light for older builds/tools.
                 "theme": "Основная белая тема",
