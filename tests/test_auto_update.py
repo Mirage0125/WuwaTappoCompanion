@@ -314,13 +314,14 @@ class AutomaticUpdateTests(unittest.TestCase):
                 "Write-Output 'HELPER_REACHED'\n",
                 encoding="utf-8-sig",
             )
-            trace = root / "powershell-output.log"
+            trace = root / "powershell-trace.log"
+            stdout_path = root / "powershell-output.log"
             status_path = root / "updater-status.json"
             values = {
                 "TargetExePath": str(root / "Companion.exe"),
                 "ArchivePath": str(root / "new.exe"),
                 "ParentProcessId": 4321,
-                "ExpectedVersion": "1.7.13",
+                "ExpectedVersion": "1.7.14",
                 "BackupRoot": str(root / "backups"),
                 "LogPath": str(root / "launch.log"),
                 "ReadyPath": str(root / "updater.ready"),
@@ -329,7 +330,7 @@ class AutomaticUpdateTests(unittest.TestCase):
             command = app.build_exe_update_bootstrap_arguments(
                 helper, values, trace, status_path
             )
-            with trace.open("w", encoding="utf-8") as output_stream:
+            with stdout_path.open("w", encoding="utf-8") as output_stream:
                 process = app.subprocess.Popen(
                     command,
                     stdin=app.subprocess.DEVNULL,
@@ -340,12 +341,13 @@ class AutomaticUpdateTests(unittest.TestCase):
                 )
                 return_code = process.wait(timeout=20)
 
-            self.assertEqual(return_code, 0, trace.read_text(encoding="utf-8", errors="replace"))
+            stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(return_code, 0, stdout_text + "\n" + trace.read_text(encoding="utf-8", errors="replace"))
             trace_text = trace.read_text(encoding="utf-8", errors="replace")
             self.assertIn("POWERSHELL BOOTSTRAP STARTED", trace_text)
             self.assertIn("INVOKING EXE UPDATER", trace_text)
-            self.assertIn("HELPER_REACHED", trace_text)
             self.assertIn("EXE UPDATER SCRIPT RETURNED", trace_text)
+            self.assertIn("HELPER_REACHED", stdout_text)
             status = json.loads(status_path.read_text(encoding="utf-8-sig"))
             self.assertEqual(status["status"], "helper-returned")
             self.assertEqual(status["stage"], "bootstrap")
@@ -372,8 +374,9 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
         self.assertIn("stdout=output_stream", app_source)
         self.assertIn("stderr=subprocess.STDOUT", app_source)
-        self.assertIn("Диагностика PowerShell:", app_source)
+        self.assertIn("Trace запуска PowerShell:", app_source)
         self.assertIn("build_exe_update_bootstrap_arguments(", app_source)
+        self.assertIn('trace_path = bootstrap_dir / "powershell-trace.log"', app_source)
         self.assertIn('status_path = bootstrap_dir / "updater-status.json"', app_source)
         self.assertIn('creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)', app_source)
         self.assertNotIn("DETACHED_PROCESS", app_source.split("def _try_install_pending_exe_update", 1)[1].split("def _download_update_release", 1)[0])
