@@ -300,6 +300,56 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("Write-BootstrapStatus 'error' 'bootstrap' $detail", bootstrap)
         self.assertIn("O''Brien", bootstrap)
 
+    @unittest.skipUnless(app.IS_WINDOWS, "Requires Windows PowerShell")
+    def test_exe_update_bootstrap_starts_powershell_and_invokes_helper(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            helper = root / "probe-helper.ps1"
+            helper.write_text(
+                "param(\n"
+                "    [string]$TargetExePath, [string]$ArchivePath, [int]$ParentProcessId,\n"
+                "    [string]$ExpectedVersion, [string]$BackupRoot, [string]$LogPath,\n"
+                "    [string]$ReadyPath, [string]$StatusPath\n"
+                ")\n"
+                "Write-Output 'HELPER_REACHED'\n",
+                encoding="utf-8-sig",
+            )
+            trace = root / "powershell-output.log"
+            status_path = root / "updater-status.json"
+            values = {
+                "TargetExePath": str(root / "Companion.exe"),
+                "ArchivePath": str(root / "new.exe"),
+                "ParentProcessId": 4321,
+                "ExpectedVersion": "1.7.13",
+                "BackupRoot": str(root / "backups"),
+                "LogPath": str(root / "launch.log"),
+                "ReadyPath": str(root / "updater.ready"),
+                "StatusPath": str(status_path),
+            }
+            command = app.build_exe_update_bootstrap_arguments(
+                helper, values, trace, status_path
+            )
+            with trace.open("w", encoding="utf-8") as output_stream:
+                process = app.subprocess.Popen(
+                    command,
+                    stdin=app.subprocess.DEVNULL,
+                    stdout=output_stream,
+                    stderr=app.subprocess.STDOUT,
+                    close_fds=True,
+                    creationflags=getattr(app.subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return_code = process.wait(timeout=20)
+
+            self.assertEqual(return_code, 0, trace.read_text(encoding="utf-8", errors="replace"))
+            trace_text = trace.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("POWERSHELL BOOTSTRAP STARTED", trace_text)
+            self.assertIn("INVOKING EXE UPDATER", trace_text)
+            self.assertIn("HELPER_REACHED", trace_text)
+            self.assertIn("EXE UPDATER SCRIPT RETURNED", trace_text)
+            status = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            self.assertEqual(status["status"], "helper-returned")
+            self.assertEqual(status["stage"], "bootstrap")
+
     def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update.ps1").read_text(encoding="utf-8-sig")
