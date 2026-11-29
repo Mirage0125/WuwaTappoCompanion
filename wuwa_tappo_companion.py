@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.13"
+VERSION = "1.7.14"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1757,6 +1757,7 @@ class CompanionApp:
         self._update_install_started = False
         self._update_installer_status_path: Optional[Path] = None
         self._update_installer_output_path: Optional[Path] = None
+        self._update_installer_trace_path: Optional[Path] = None
         self._update_installer_process: Optional[subprocess.Popen] = None
         self._update_installer_ready_path: Optional[Path] = None
         self._update_installer_started_at: Optional[float] = None
@@ -4003,8 +4004,9 @@ class CompanionApp:
                 "StatusPath": str(status_path),
             }
             output_path = bootstrap_dir / "powershell-output.log"
+            trace_path = bootstrap_dir / "powershell-trace.log"
             arguments = build_exe_update_bootstrap_arguments(
-                helper_path, named_values, output_path, status_path,
+                helper_path, named_values, trace_path, status_path,
             )
             # CREATE_NO_WINDOW hides PowerShell without detaching it from the
             # redirected diagnostic handles. The child remains independent
@@ -4013,6 +4015,7 @@ class CompanionApp:
             self._remember_tappo_for_update_restart()
             self._save_settings()
             self._update_installer_status_path = status_path
+            self._update_installer_trace_path = trace_path
             with output_path.open("a", encoding="utf-8", errors="replace") as output_stream:
                 installer_process = subprocess.Popen(
                     arguments,
@@ -4034,8 +4037,9 @@ class CompanionApp:
             write_launch_log(
                 f"Запущен отдельный PowerShell-установщик EXE v{release.version}; "
                 f"ожидаю предварительной проверки; target={target_exe}; "
-                f"helper={helper_path}; ready={ready_path}; output={output_path}; status={status_path}; "
-                f"powershell={arguments[0]}; mode=EncodedCommand"
+                f"helper={helper_path}; ready={ready_path}; output={output_path}; "
+                f"trace={trace_path}; status={status_path}; powershell={arguments[0]}; "
+                f"mode=EncodedCommand"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4222,17 +4226,28 @@ class CompanionApp:
     def _fail_update_installer_start(self, message: str) -> None:
         """Leave Companion running and preserve PowerShell diagnostics when startup fails."""
         output_path = getattr(self, "_update_installer_output_path", None)
+        trace_path = getattr(self, "_update_installer_trace_path", None)
         status_path = getattr(self, "_update_installer_status_path", None)
         if output_path is not None:
             try:
                 if output_path.is_file():
                     output = output_path.read_text(encoding="utf-8", errors="replace").strip()
                     if output:
-                        message += "\n\nДиагностика PowerShell:\n" + output[-4500:]
-                message += "\n\nTrace PowerShell: " + str(output_path)
+                        message += "\n\nВывод PowerShell:\n" + output[-3500:]
+                message += "\nФайл stdout PowerShell: " + str(output_path)
             except OSError as exc:
-                message += "\n\nНе удалось прочитать trace PowerShell: " + str(exc)
+                message += "\nНе удалось прочитать stdout PowerShell: " + str(exc)
             self._update_installer_output_path = None
+        if trace_path is not None:
+            try:
+                if trace_path.is_file():
+                    trace = trace_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if trace:
+                        message += "\n\nTrace запуска PowerShell:\n" + trace[-4500:]
+                message += "\nФайл trace PowerShell: " + str(trace_path)
+            except OSError as exc:
+                message += "\nНе удалось прочитать trace PowerShell: " + str(exc)
+            self._update_installer_trace_path = None
         if status_path is not None:
             try:
                 if status_path.is_file():
