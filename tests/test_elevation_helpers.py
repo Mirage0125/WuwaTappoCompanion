@@ -179,15 +179,48 @@ class ElevationHelperTests(unittest.TestCase):
         self.assertIn('fallbackTrace={helper_fallback_trace}', source)
         self.assertIn('полный архив версии {VERSION}.', source)
 
-    def test_source_autostart_command_uses_hidden_wscript_launcher(self):
+    def test_autostart_command_uses_hidden_local_vbs_bootstrap(self):
         with mock.patch.object(companion, "IS_WINDOWS", True):
-            with mock.patch.dict(companion.os.environ, {"SystemRoot": r"C:\Windows"}, clear=False):
-                with mock.patch.object(companion.Path, "is_file", return_value=True):
-                    command = companion.build_autostart_command()
+            with mock.patch.dict(
+                companion.os.environ,
+                {"SystemRoot": r"C:\Windows", "LOCALAPPDATA": r"C:\Users\Test User\AppData\Local"},
+                clear=False,
+            ):
+                command = companion.build_autostart_command()
         self.assertIn("wscript.exe", command.casefold())
         self.assertIn("//B", command)
         self.assertIn("//NoLogo", command)
-        self.assertIn("Start.vbs", command)
+        self.assertIn("autostart_launcher.vbs", command)
+        self.assertNotIn("Start.vbs", command)
+
+    def test_autostart_bootstrap_sets_working_directory_and_records_launch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            app = root / "Wuwa Tappo Companion.exe"
+            app.write_text("", encoding="utf-8")
+            local_app_data = root / "Local App Data"
+            with mock.patch.object(companion, "IS_WINDOWS", True):
+                with mock.patch.object(companion.sys, "frozen", True, create=True):
+                    with mock.patch.object(companion.sys, "executable", str(app)):
+                        with mock.patch.dict(
+                            companion.os.environ,
+                            {"LOCALAPPDATA": str(local_app_data)},
+                            clear=False,
+                        ):
+                            script = companion.build_autostart_launcher_script()
+            self.assertIn(f'appPath = "{app}"', script)
+            self.assertIn(f'workingDirectory = "{root}"', script)
+            self.assertIn('shell.CurrentDirectory = workingDirectory', script)
+            self.assertIn('" --autostart-launch"', script)
+            self.assertIn("LAUNCH DISPATCHED", script)
+            self.assertIn("autostart.log", script)
+
+    def test_source_start_vbs_sets_its_folder_and_forwards_launcher_arguments(self):
+        script = companion.app_resource_path("Start.vbs").read_text(encoding="utf-8-sig")
+        self.assertIn("shell.CurrentDirectory = fso.GetParentFolderName(WScript.ScriptFullName)", script)
+        self.assertIn("For Each argument In WScript.Arguments", script)
+        self.assertIn("& extraArguments", script)
 
     def test_autostart_registry_changes_are_not_available_outside_windows(self):
         with mock.patch.object(companion, "IS_WINDOWS", False):
