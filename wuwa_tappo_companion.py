@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.15"
+VERSION = "1.7.16"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -347,6 +347,20 @@ def unload_private_fonts(paths: list[Path]) -> None:
 def _powershell_single_quote(value: str | Path | int) -> str:
     """Return a PowerShell single-quoted string literal."""
     return "'" + str(value).replace("'", "''") + "'"
+
+
+
+def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> Path:
+    """Copy a PowerShell helper as ASCII so Windows PowerShell 5.1 reads it safely."""
+    script_text = Path(source_path).read_text(encoding="utf-8-sig")
+    try:
+        script_bytes = script_text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("PowerShell helper must contain ASCII-only text") from exc
+    destination = Path(destination_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(script_bytes)
+    return destination
 
 
 def build_exe_update_bootstrap_arguments(
@@ -4039,7 +4053,7 @@ class CompanionApp:
         bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_ExeUpdater_"))
         try:
             helper_path = bootstrap_dir / "auto_update_exe.ps1"
-            shutil.copy2(source_helper, helper_path)
+            write_ascii_powershell_script(source_helper, helper_path)
             ready_path = bootstrap_dir / "updater.ready"
             status_path = bootstrap_dir / "updater-status.json"
             backup_root = settings_path().parent / "exe-update-backups"
