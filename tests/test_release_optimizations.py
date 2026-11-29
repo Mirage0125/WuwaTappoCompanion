@@ -154,18 +154,26 @@ class ProcessWatcherTests(unittest.TestCase):
         self.assertEqual(pid_mock.call_count, 1)
         self.assertIn("process-handle-1234", kernel.closed)
 
-    def test_handle_permission_failure_uses_safe_fallback(self):
-        watcher, kernel, _pid_patch = self.make_watcher()
+    def test_handle_permission_failure_uses_last_pid_snapshot_until_refresh(self):
+        watcher, kernel, pid_mock = self.make_watcher()
         kernel.fail_open.add(1234)
-        with mock.patch.object(app, "is_tappo_running", return_value=True) as fallback:
-            self.assertTrue(watcher.refresh())
-            self.assertTrue(watcher.is_running())
-        self.assertGreaterEqual(fallback.call_count, 2)
+        self.assertTrue(watcher.refresh())
+        self.assertTrue(watcher.is_running())
+        self.assertEqual(pid_mock.call_count, 1)
+        pid_mock.return_value = []
+        self.assertFalse(watcher.refresh())
+        self.assertEqual(pid_mock.call_count, 2)
 
     def test_click_worker_uses_cached_handle_checks(self):
         source = inspect.getsource(app.CompanionApp._click_worker)
         self.assertIn("process_watcher.refresh()", source)
         self.assertIn("process_watcher.is_running()", source)
+        self.assertNotIn("is_tappo_running()", source)
+
+    def test_main_monitor_uses_cached_process_watcher(self):
+        source = inspect.getsource(app.CompanionApp._monitor_tick)
+        self.assertIn("self._tappo_process_watcher.refresh()", source)
+        self.assertIn("self._tappo_process_watcher.is_running()", source)
         self.assertNotIn("is_tappo_running()", source)
 
 
