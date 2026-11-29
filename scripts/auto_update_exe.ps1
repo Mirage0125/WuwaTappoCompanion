@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^\d+(?:\.\d+){1,2}$')][string]$ExpectedVersion,
     [Parameter(Mandatory = $true)][string]$BackupRoot,
     [Parameter(Mandatory = $true)][string]$LogPath,
-    [Parameter(Mandatory = $true)][string]$ReadyPath
+    [Parameter(Mandatory = $true)][string]$ReadyPath,
+    [Parameter(Mandatory = $true)][string]$StatusPath
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -15,11 +16,16 @@ function Write-UpdateLog([string]$Message) {
     if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
 }
+function Write-UpdateStatus([string]$Status, [string]$Stage, [string]$Detail = '') {
+    $payload = @{ status = $Status; stage = $Stage; detail = $Detail; pid = $PID; time = (Get-Date).ToString('o') } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($StatusPath, $payload, [System.Text.UTF8Encoding]::new($false))
+}
 $backup = $null
 $replacementStarted = $false
 $restartProcess = $null
 try {
     Write-UpdateLog "EXE updater script started; pid=$PID; version=$ExpectedVersion; target=$TargetExePath; archive=$ArchivePath; ready=$ReadyPath"
+    Write-UpdateStatus 'helper-started' 'script-start'
     $TargetExePath = [System.IO.Path]::GetFullPath($TargetExePath)
     $ArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
     if (-not (Test-Path -LiteralPath $TargetExePath -PathType Leaf)) { throw "Установленный Companion EXE не найден: $TargetExePath" }
@@ -34,6 +40,7 @@ try {
     $readyParent = Split-Path -Parent $ReadyPath
     if ($readyParent) { New-Item -ItemType Directory -Path $readyParent -Force | Out-Null }
     [System.IO.File]::WriteAllText($ReadyPath, 'ready', [System.Text.Encoding]::UTF8)
+    Write-UpdateStatus 'ready' 'preflight'
     Write-UpdateLog "EXE updater preflight passed for v$ExpectedVersion; target=$TargetExePath"
     $deadline = (Get-Date).AddSeconds(180)
     while (Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue) {
@@ -58,6 +65,7 @@ try {
     Start-Sleep -Seconds 8
     $restartProcess.Refresh()
     if ($restartProcess.HasExited) { throw "Новая версия завершилась сразу после запуска (код $($restartProcess.ExitCode))." }
+    Write-UpdateStatus 'success' 'restart' ("PID=" + $restartProcess.Id)
     Write-UpdateLog "Автоматическое обновление EXE до v$ExpectedVersion успешно завершено; PID=$($restartProcess.Id)"
     Remove-Item -LiteralPath $ArchivePath -Force -ErrorAction SilentlyContinue
     $oldBackups = @(Get-ChildItem -LiteralPath $BackupRoot -Filter '*.exe' -File | Sort-Object CreationTimeUtc -Descending | Select-Object -Skip 3)
@@ -65,6 +73,7 @@ try {
 }
 catch {
     $message = $_.Exception.Message
+    try { Write-UpdateStatus 'error' 'update' $message } catch { }
     Write-UpdateLog "ОШИБКА EXE-обновления: $message"
     if ($restartProcess -and -not $restartProcess.HasExited) { try { Stop-Process -Id $restartProcess.Id -Force -ErrorAction SilentlyContinue } catch {} }
     if ($replacementStarted -and $backup -and (Test-Path -LiteralPath $backup -PathType Leaf)) {

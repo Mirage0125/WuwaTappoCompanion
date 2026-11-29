@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.12"
+VERSION = "1.7.13"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -347,6 +347,75 @@ def unload_private_fonts(paths: list[Path]) -> None:
 def _powershell_single_quote(value: str | Path | int) -> str:
     """Return a PowerShell single-quoted string literal."""
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_exe_update_bootstrap_arguments(
+    script_path: Path,
+    named_values: dict[str, str | int],
+    trace_path: Path,
+    status_path: Path,
+) -> list[str]:
+    """Build a self-logging, encoded PowerShell command for EXE replacement.
+
+    The first PowerShell statements write a trace and status file before the
+    bundled updater is invoked. This distinguishes a PowerShell startup failure
+    from a failure inside auto_update_exe.ps1.
+    """
+    required = {
+        "TargetExePath", "ArchivePath", "ParentProcessId", "ExpectedVersion",
+        "BackupRoot", "LogPath", "ReadyPath", "StatusPath",
+    }
+    missing = sorted(required - set(named_values))
+    if missing:
+        raise ValueError("Не заданы параметры EXE-обновления: " + ", ".join(missing))
+
+    helper_literal = _powershell_single_quote(script_path)
+    trace_literal = _powershell_single_quote(trace_path)
+    status_literal = _powershell_single_quote(status_path)
+    parameter_lines = ["$helperArguments = @{"]
+    for name, value in named_values.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+            raise ValueError(f"Недопустимое имя параметра PowerShell: {name}")
+        rendered = str(int(value)) if isinstance(value, int) else _powershell_single_quote(value)
+        parameter_lines.append(f"    {name} = {rendered}")
+    parameter_lines.append("}")
+
+    bootstrap = "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        f"$tracePath = {trace_literal}",
+        f"$statusPath = {status_literal}",
+        f"$helperPath = {helper_literal}",
+        "function Write-BootstrapTrace([string]$Message) {",
+        "    $line = '[{0}] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Message",
+        "    [System.IO.File]::AppendAllText($tracePath, $line + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))",
+        "}",
+        "function Write-BootstrapStatus([string]$Status, [string]$Stage, [string]$Detail = '') {",
+        "    $payload = @{ status = $Status; stage = $Stage; detail = $Detail; pid = $PID; time = (Get-Date).ToString('o') } | ConvertTo-Json -Compress",
+        "    [System.IO.File]::WriteAllText($statusPath, $payload, [System.Text.UTF8Encoding]::new($false))",
+        "}",
+        "try {",
+        "    Write-BootstrapTrace 'POWERSHELL BOOTSTRAP STARTED'",
+        "    Write-BootstrapStatus 'bootstrap-started' 'bootstrap'",
+        *parameter_lines,
+        "    Write-BootstrapTrace ('INVOKING EXE UPDATER: ' + $helperPath)",
+        "    & $helperPath @helperArguments",
+        "    Write-BootstrapTrace 'EXE UPDATER SCRIPT RETURNED'",
+        "    Write-BootstrapStatus 'helper-returned' 'bootstrap' ''",
+        "}",
+        "catch {",
+        "    $detail = $_.Exception.ToString()",
+        "    try { Write-BootstrapTrace ('BOOTSTRAP ERROR: ' + $detail) } catch { }",
+        "    try { Write-BootstrapStatus 'error' 'bootstrap' $detail } catch { }",
+        "    exit 1",
+        "}",
+    ])
+    encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
+    return [
+        powershell_executable(),
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+        "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+        "-EncodedCommand", encoded,
+    ]
 
 
 def build_powershell_encoded_arguments(
@@ -1686,6 +1755,8 @@ class CompanionApp:
         self._pending_exe_update: Optional[Path] = None
         self._update_download_busy = False
         self._update_install_started = False
+        self._update_installer_status_path: Optional[Path] = None
+        self._update_installer_output_path: Optional[Path] = None
         self._update_installer_process: Optional[subprocess.Popen] = None
         self._update_installer_ready_path: Optional[Path] = None
         self._update_installer_started_at: Optional[float] = None
@@ -3918,27 +3989,31 @@ class CompanionApp:
             helper_path = bootstrap_dir / "auto_update_exe.ps1"
             shutil.copy2(source_helper, helper_path)
             ready_path = bootstrap_dir / "updater.ready"
+            status_path = bootstrap_dir / "updater-status.json"
             backup_root = settings_path().parent / "exe-update-backups"
             log_path = launch_log_path()
-            arguments = [
-                "powershell.exe", "-NoProfile", "-NonInteractive",
-                "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                "-File", str(helper_path),
-                "-TargetExePath", str(target_exe),
-                "-ArchivePath", str(executable),
-                "-ParentProcessId", str(os.getpid()),
-                "-ExpectedVersion", release.version,
-                "-BackupRoot", str(backup_root),
-                "-LogPath", str(log_path),
-                "-ReadyPath", str(ready_path),
-            ]
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
+            named_values = {
+                "TargetExePath": str(target_exe),
+                "ArchivePath": str(executable),
+                "ParentProcessId": os.getpid(),
+                "ExpectedVersion": release.version,
+                "BackupRoot": str(backup_root),
+                "LogPath": str(log_path),
+                "ReadyPath": str(ready_path),
+                "StatusPath": str(status_path),
+            }
+            output_path = bootstrap_dir / "powershell-output.log"
+            arguments = build_exe_update_bootstrap_arguments(
+                helper_path, named_values, output_path, status_path,
             )
+            # CREATE_NO_WINDOW hides PowerShell without detaching it from the
+            # redirected diagnostic handles. The child remains independent
+            # when the Companion parent exits after readiness is confirmed.
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._remember_tappo_for_update_restart()
             self._save_settings()
-            output_path = bootstrap_dir / "powershell-output.log"
-            with output_path.open("w", encoding="utf-8", errors="replace") as output_stream:
+            self._update_installer_status_path = status_path
+            with output_path.open("a", encoding="utf-8", errors="replace") as output_stream:
                 installer_process = subprocess.Popen(
                     arguments,
                     cwd=str(target_exe.parent),
@@ -3959,7 +4034,8 @@ class CompanionApp:
             write_launch_log(
                 f"Запущен отдельный PowerShell-установщик EXE v{release.version}; "
                 f"ожидаю предварительной проверки; target={target_exe}; "
-                f"helper={helper_path}; ready={ready_path}; output={output_path}"
+                f"helper={helper_path}; ready={ready_path}; output={output_path}; status={status_path}; "
+                f"powershell={arguments[0]}; mode=EncodedCommand"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4146,16 +4222,33 @@ class CompanionApp:
     def _fail_update_installer_start(self, message: str) -> None:
         """Leave Companion running and preserve PowerShell diagnostics when startup fails."""
         output_path = getattr(self, "_update_installer_output_path", None)
+        status_path = getattr(self, "_update_installer_status_path", None)
         if output_path is not None:
             try:
                 if output_path.is_file():
                     output = output_path.read_text(encoding="utf-8", errors="replace").strip()
                     if output:
-                        message += "\n\nВывод PowerShell:\n" + output[-3500:]
-                message += "\n\nФайл вывода PowerShell: " + str(output_path)
+                        message += "\n\nДиагностика PowerShell:\n" + output[-4500:]
+                message += "\n\nTrace PowerShell: " + str(output_path)
             except OSError as exc:
-                message += "\n\nНе удалось прочитать вывод PowerShell: " + str(exc)
+                message += "\n\nНе удалось прочитать trace PowerShell: " + str(exc)
             self._update_installer_output_path = None
+        if status_path is not None:
+            try:
+                if status_path.is_file():
+                    status = json.loads(status_path.read_text(encoding="utf-8-sig"))
+                    message += (
+                        "\n\nСтатус установщика: "
+                        + str(status.get("status", "неизвестен"))
+                        + " · этап: " + str(status.get("stage", "неизвестен"))
+                    )
+                    detail = str(status.get("detail", "")).strip()
+                    if detail:
+                        message += "\n" + detail[-2500:]
+                message += "\nФайл статуса: " + str(status_path)
+            except (OSError, ValueError, TypeError) as exc:
+                message += "\nНе удалось прочитать статус установщика: " + str(exc)
+            self._update_installer_status_path = None
         self._update_install_started = False
         self._update_installer_process = None
         self._update_installer_ready_path = None
