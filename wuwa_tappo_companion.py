@@ -412,7 +412,7 @@ def build_exe_update_bootstrap_arguments(
     encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
     return [
         powershell_executable(),
-        "-NoLogo", "-NoProfile", "-NonInteractive",
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
         "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
         "-EncodedCommand", encoded,
     ]
@@ -4002,9 +4002,9 @@ class CompanionApp:
                 "ReadyPath": str(ready_path),
                 "StatusPath": str(status_path),
             }
+            output_path = bootstrap_dir / "powershell-output.log"
             arguments = build_exe_update_bootstrap_arguments(
-                helper_path, named_values, output_path := (bootstrap_dir / "powershell-output.log"),
-                status_path,
+                helper_path, named_values, output_path, status_path,
             )
             # CREATE_NO_WINDOW hides PowerShell without detaching it from the
             # redirected diagnostic handles. The child remains independent
