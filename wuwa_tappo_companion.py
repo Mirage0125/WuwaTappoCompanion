@@ -3116,10 +3116,10 @@ class CompanionApp:
                   outline=p["outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Копировать выделенное", command=self._copy_selected_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["selection_outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Открыть папку логов", command=self._open_log_folder,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["selection_outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         panel = self._panel(page, padx=8, pady=8)
         panel.pack(fill="both", expand=True)
         text_shell = RoundedFrame(panel, fill=p["entry"], outside=p["panel"],
