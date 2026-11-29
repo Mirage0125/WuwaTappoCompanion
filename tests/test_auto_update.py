@@ -352,6 +352,25 @@ class AutomaticUpdateTests(unittest.TestCase):
             self.assertEqual(status["status"], "helper-returned")
             self.assertEqual(status["stage"], "bootstrap")
 
+
+    def test_exe_updater_script_is_ascii_and_copied_without_utf8_ambiguity(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "scripts" / "auto_update_exe.ps1"
+        source_text = source.read_text(encoding="utf-8-sig")
+        self.assertTrue(all(ord(character) < 128 for character in source_text))
+
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "auto_update_exe.ps1"
+            result = app.write_ascii_powershell_script(source, destination)
+            self.assertEqual(result, destination)
+            self.assertEqual(destination.read_bytes(), source_text.encode("ascii"))
+            self.assertFalse(destination.read_bytes().startswith(b"\\xef\\xbb\\xbf"))
+
+            non_ascii_source = Path(folder) / "non_ascii.ps1"
+            non_ascii_source.write_text("$message = 'ошибка'\\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ASCII-only"):
+                app.write_ascii_powershell_script(non_ascii_source, destination)
+
     def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update.ps1").read_text(encoding="utf-8-sig")
@@ -363,8 +382,9 @@ class AutomaticUpdateTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update_exe.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("$restartProcess = Start-Process -FilePath $TargetExePath", source)
-        self.assertIn("Предыдущий EXE восстановлен из резервной копии", source)
-        self.assertIn("Запущена текущая версия Companion после ошибки", source)
+        self.assertIn("Previous EXE restored from backup", source)
+        self.assertIn("Current Companion version restarted after the update failed", source)
+        self.assertTrue(all(ord(character) < 128 for character in source))
         self.assertIn('Write-UpdateLog "EXE updater script started;', source)
         self.assertIn("Write-UpdateStatus 'helper-started' 'script-start'", source)
         self.assertIn("Write-UpdateStatus 'ready' 'preflight'", source)
@@ -376,6 +396,7 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("stderr=subprocess.STDOUT", app_source)
         self.assertIn("Trace запуска PowerShell:", app_source)
         self.assertIn("build_exe_update_bootstrap_arguments(", app_source)
+        self.assertIn("write_ascii_powershell_script(source_helper, helper_path)", app_source)
         self.assertIn('trace_path = bootstrap_dir / "powershell-trace.log"', app_source)
         self.assertIn('status_path = bootstrap_dir / "updater-status.json"', app_source)
         self.assertIn('creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)', app_source)
