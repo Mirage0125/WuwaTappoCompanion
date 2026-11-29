@@ -408,7 +408,8 @@ class _WebSocket:
             self.close()
             raise CDPError("Некорректный WebSocket accept")
 
-    def send_text(self, value: str) -> None:
+    @staticmethod
+    def _encode_client_text_frame(value: str) -> bytes:
         payload = value.encode("utf-8")
         size = len(payload)
         header = bytearray([0x81])
@@ -422,8 +423,18 @@ class _WebSocket:
             header.extend(struct.pack(">Q", size))
         mask = os.urandom(4)
         header.extend(mask)
-        header.extend(byte ^ mask[i & 3] for i, byte in enumerate(payload))
-        self.sock.sendall(header)
+        masked_payload = bytes(byte ^ mask[i & 3] for i, byte in enumerate(payload))
+        return bytes(header) + masked_payload
+
+    def send_text_many(self, values: list[str]) -> None:
+        """Write several ordered CDP text frames in one socket operation."""
+        if not values:
+            return
+        frames = [self._encode_client_text_frame(value) for value in values]
+        self.sock.sendall(b"".join(frames))
+
+    def send_text(self, value: str) -> None:
+        self.send_text_many([value])
 
     def _recv_exact(self, size: int) -> bytes:
         chunks = bytearray()
@@ -668,6 +679,53 @@ class TappoSession:
                 raise CDPError(str(error.get("message") or "Ошибка команды CDP")[:180])
             return message.get("result") or {}
 
+    def command_batch(self, commands: list[tuple[str, Optional[dict]]]) -> list[dict]:
+        """Pipeline ordered CDP commands in one socket write and collect every response."""
+        if not commands:
+            return []
+        if self.ws is None:
+            self.connect()
+
+        command_ids = []
+        payloads = []
+        for method, params in commands:
+            self.seq += 1
+            command_id = self.seq
+            command_ids.append(command_id)
+            payloads.append(json.dumps({
+                "id": command_id,
+                "method": method,
+                "params": params or {},
+            }))
+
+        assert self.ws is not None
+        self.ws.send_text_many(payloads)
+
+        pending = set(command_ids)
+        responses = {}
+        first_error = None
+        while pending:
+            message = json.loads(self.ws.recv_text())
+            if not isinstance(message, dict):
+                continue
+            response_id = message.get("id")
+            if response_id not in pending:
+                # Ignore CDP events and responses to unrelated commands.
+                continue
+            pending.remove(response_id)
+            if message.get("error"):
+                error = message["error"]
+                detail = error.get("message") if isinstance(error, dict) else None
+                if first_error is None:
+                    first_error = CDPError(str(detail or "Ошибка команды CDP")[:180])
+            else:
+                result = message.get("result") or {}
+                responses[response_id] = result if isinstance(result, dict) else {}
+
+        if first_error is not None:
+            raise first_error
+        return [responses.get(command_id, {}) for command_id in command_ids]
+
     def evaluate(self, expression: str):
         result = self.command("Runtime.evaluate", {
             "expression": expression,
@@ -710,18 +768,16 @@ class TappoSession:
         point = self.pet_click_point()
         x, y = float(point["x"]), float(point["y"])
         common = {"x": x, "y": y, "modifiers": 0, "pointerType": "mouse"}
-        self.command("Input.dispatchMouseEvent", {**common, "type": "mouseMoved"})
-        pressed = False
-        try:
-            self.command("Input.dispatchMouseEvent", {
+        # Preserve hover/press/release order while avoiding one round trip per event.
+        self.command_batch([
+            ("Input.dispatchMouseEvent", {**common, "type": "mouseMoved"}),
+            ("Input.dispatchMouseEvent", {
                 **common, "type": "mousePressed", "button": "left", "buttons": 1, "clickCount": 1,
-            })
-            pressed = True
-        finally:
-            if pressed:
-                self.command("Input.dispatchMouseEvent", {
-                    **common, "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1,
-                })
+            }),
+            ("Input.dispatchMouseEvent", {
+                **common, "type": "mouseReleased", "button": "left", "buttons": 0, "clickCount": 1,
+            }),
+        ])
         return {
             "status": "dispatched",
             "selector": point.get("selector", ".pet-dock"),
