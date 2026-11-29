@@ -21,6 +21,11 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('self.interval_spin = ttk.Spinbox(', source)
         self.assertNotIn('content_scrollbar = tk.Scrollbar(', source)
         self.assertNotIn('log_scroll = tk.Scrollbar(', source)
+        for marker in ('content_scrollbar = ttk.Scrollbar(', 'log_scroll = ttk.Scrollbar('):
+            segment = source.split(marker, 1)[1].split(')', 1)[0]
+            self.assertNotIn('width=', segment)
+        scrollbar_style = source.split('"Companion.Vertical.TScrollbar",', 1)[1].split(')', 1)[0]
+        self.assertIn('width=max(', scrollbar_style)
 
     def test_target_status_is_wrapped_inside_its_own_frame(self):
         from pathlib import Path

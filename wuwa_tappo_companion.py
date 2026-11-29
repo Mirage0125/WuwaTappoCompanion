@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.10"
+VERSION = "1.7.11"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -2127,6 +2127,7 @@ class CompanionApp:
             background=p["track"], troughcolor=p["body"], bordercolor=p["body"],
             arrowcolor=p["text"], lightcolor=p["track"], darkcolor=p["track"],
             relief="flat", borderwidth=0,
+            width=max(9, int(10 * getattr(self, "ui_scale", 1.0))),
         )
         style.map(
             "Companion.Vertical.TScrollbar",
@@ -2234,7 +2235,7 @@ class CompanionApp:
         content_scrollbar = ttk.Scrollbar(
             content_area, orient="vertical",
             command=lambda *args: self.content_canvas.yview(*args),
-            style="Companion.Vertical.TScrollbar", width=max(9, int(10 * scale)),
+            style="Companion.Vertical.TScrollbar",
         )
         content_scrollbar.pack(side="right", fill="y", padx=(int(8 * scale), 0))
         scroll_host = tk.Frame(content_shell, bg=p["body"])
@@ -2998,7 +2999,7 @@ class CompanionApp:
             padx=10, pady=10, height=18, state="disabled", takefocus=True)
         log_scroll = ttk.Scrollbar(
             text_frame, orient="vertical", command=self.log_text_widget.yview,
-            style="Companion.Vertical.TScrollbar", width=9)
+            style="Companion.Vertical.TScrollbar")
         self.log_text_widget.configure(yscrollcommand=log_scroll.set)
         self.log_text_widget.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
