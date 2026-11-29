@@ -180,13 +180,15 @@ class ElevationHelperTests(unittest.TestCase):
         self.assertIn('полный архив версии {VERSION}.', source)
 
     def test_autostart_command_uses_hidden_local_vbs_bootstrap(self):
-        with mock.patch.object(companion, "IS_WINDOWS", True):
-            with mock.patch.dict(
-                companion.os.environ,
-                {"SystemRoot": r"C:\Windows", "LOCALAPPDATA": r"C:\Users\Test User\AppData\Local"},
-                clear=False,
-            ):
-                command = companion.build_autostart_command()
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.object(companion, "IS_WINDOWS", True):
+                with mock.patch.dict(
+                    companion.os.environ,
+                    {"SystemRoot": r"C:\Windows", "LOCALAPPDATA": temp_dir},
+                    clear=False,
+                ):
+                    command = companion.build_autostart_command()
         self.assertIn("wscript.exe", command.casefold())
         self.assertIn("//B", command)
         self.assertIn("//NoLogo", command)
@@ -221,6 +223,15 @@ class ElevationHelperTests(unittest.TestCase):
         self.assertIn("shell.CurrentDirectory = fso.GetParentFolderName(WScript.ScriptFullName)", script)
         self.assertIn("For Each argument In WScript.Arguments", script)
         self.assertIn("& extraArguments", script)
+
+    def test_autostart_log_uses_same_utf16_encoding_as_vbs_launcher(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.object(companion, "IS_WINDOWS", True):
+                with mock.patch.dict(companion.os.environ, {"LOCALAPPDATA": temp_dir}, clear=False):
+                    companion.write_autostart_log("COMPANION STARTED; PID=123")
+                    content = companion.autostart_log_path().read_text(encoding="utf-16")
+        self.assertIn("COMPANION STARTED; PID=123", content)
 
     def test_autostart_registry_changes_are_not_available_outside_windows(self):
         with mock.patch.object(companion, "IS_WINDOWS", False):
