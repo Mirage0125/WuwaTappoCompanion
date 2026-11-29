@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.8"
+VERSION = "1.7.9"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1685,6 +1685,8 @@ class CompanionApp:
         self._load_settings()
         self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
         self._build_ui()
+        self.root.bind_all("<Control-c>", self._copy_focused_text, add="+")
+        self.root.bind_all("<Control-C>", self._copy_focused_text, add="+")
         self.root.bind("<Configure>", self._on_root_configure, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(100, self._monitor_tick)
@@ -1710,7 +1712,8 @@ class CompanionApp:
             "header": "#F6E4CC", "panel": "#FBEDD5", "panel_alt": "#FEF6DD",
             "text": "#8E5E43", "muted": "#8E7B6A", "accent": "#FED291",
             "accent_edge": "#EBCE9C", "button": "#8E5E43", "button_text": "#FEF1DC",
-            "outline": "#EBCE9C", "track": "#F6E4CC", "good": "#44CE7D",
+            "outline": "#EBCE9C", "selection_outline": "#8E5E43",
+            "track": "#F6E4CC", "good": "#44CE7D",
             "warning": "#D6A36E", "error": "#DE586C", "info": "#0026FF",
             "entry": "#FEF1DC", "shadow": "#8E7B6A",
         },
@@ -1755,6 +1758,14 @@ class CompanionApp:
 
         options["font"] = selected_font()
         label = tk.Label(parent, **options)
+        label._companion_text_getter = lambda target=label, textvariable=variable: (
+            str(textvariable.get()) if textvariable is not None else str(target.cget("text") or "")
+        )
+        label.configure(takefocus=False, cursor="xterm")
+        label.bind("<Button-1>", lambda _event, target=label: target.focus_set(), add="+")
+        label.bind("<Button-3>", lambda event, target=label: self._show_text_copy_menu(event, target), add="+")
+        label.bind("<Control-c>", lambda _event, target=label: self._copy_label_widget(target), add="+")
+        label.bind("<Control-C>", lambda _event, target=label: self._copy_label_widget(target), add="+")
         if variable is not None and hasattr(variable, "trace_add"):
             try:
                 trace_id = variable.trace_add("write", lambda *_: label.configure(font=selected_font()))
@@ -2105,10 +2116,66 @@ class CompanionApp:
                   foreground=[("readonly", p["text"]), ("disabled", p["muted"])],
                   selectbackground=[("readonly", p["panel_alt"])],
                   selectforeground=[("readonly", p["text"])])
-        style.configure("Vertical.TScrollbar", background=p["track"],
-                        troughcolor=p["body"], bordercolor=p["body"],
-                        arrowcolor=p["text"], lightcolor=p["track"],
-                        darkcolor=p["track"])
+        # Theme native popup lists as well as the visible field; otherwise
+        # Tk's popdown Listbox falls back to the Windows #F0F0F0 system colour.
+        self.root.option_add("*TCombobox*Listbox.background", p["panel_alt"])
+        self.root.option_add("*TCombobox*Listbox.foreground", p["text"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", p["accent"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", p["button"])
+        style.configure(
+            "Companion.Vertical.TScrollbar",
+            background=p["track"], troughcolor=p["body"], bordercolor=p["body"],
+            arrowcolor=p["text"], lightcolor=p["track"], darkcolor=p["track"],
+            relief="flat", borderwidth=0,
+        )
+        style.map(
+            "Companion.Vertical.TScrollbar",
+            background=[("pressed", p["accent_edge"]), ("active", p["accent"])],
+            arrowcolor=[("disabled", p["muted"])],
+        )
+        style.configure(
+            "Companion.TSpinbox",
+            fieldbackground=p["entry"], background=p["accent"],
+            foreground=p["text"], arrowcolor=p["button"],
+            bordercolor=p["outline"], lightcolor=p["entry"], darkcolor=p["entry"],
+            borderwidth=0, relief="flat", padding=(7, 5),
+            arrowsize=max(11, int(13 * getattr(self, "ui_scale", 1.0))),
+            font=self._number_font(11),
+        )
+        style.map(
+            "Companion.TSpinbox",
+            fieldbackground=[("disabled", p["panel"]), ("readonly", p["entry"])],
+            foreground=[("disabled", p["muted"]), ("readonly", p["text"])],
+            background=[("pressed", p["accent"]), ("active", p["accent_edge"])],
+            arrowcolor=[("disabled", p["muted"])],
+        )
+
+    def _style_combobox_popup(self, combo) -> None:
+        """Remove the native grey popup list and apply the Companion palette."""
+        p = self.palette
+        try:
+            popdown = str(self.root.tk.call("ttk::combobox::PopdownWindow", combo))
+        except tk.TclError:
+            return
+        try:
+            self.root.tk.call(
+                f"{popdown}.f.l", "configure",
+                "-background", p["panel_alt"], "-foreground", p["text"],
+                "-selectbackground", p["accent"], "-selectforeground", p["button"],
+                "-borderwidth", 0, "-highlightthickness", 0,
+            )
+        except tk.TclError:
+            pass
+        try:
+            self.root.tk.call(
+                f"{popdown}.f.sb", "configure",
+                "-background", p["track"], "-troughcolor", p["body"],
+                "-activebackground", p["accent_edge"],
+                "-borderwidth", 0, "-highlightthickness", 0,
+            )
+        except tk.TclError:
+            # Some Tk themes build the popdown scrollbar as a TTK element.
+            pass
 
     def _build_ui(self) -> None:
         """Build the four connected pages using the supplied Wuwa Tappo design language."""
@@ -2164,10 +2231,10 @@ class CompanionApp:
             border_width=UI_OUTLINE_WIDTH,
         )
         content_shell.pack(side="left", fill="both", expand=True)
-        content_scrollbar = tk.Scrollbar(
-            content_area, orient="vertical", command=lambda *args: self.content_canvas.yview(*args),
-            width=max(6, int(7 * scale)), bg=p["track"], troughcolor=p["body"],
-            activebackground=p["accent_edge"], highlightthickness=0, bd=0,
+        content_scrollbar = ttk.Scrollbar(
+            content_area, orient="vertical",
+            command=lambda *args: self.content_canvas.yview(*args),
+            style="Companion.Vertical.TScrollbar", width=max(9, int(10 * scale)),
         )
         content_scrollbar.pack(side="right", fill="y", padx=(int(8 * scale), 0))
         scroll_host = tk.Frame(content_shell, bg=p["body"])
@@ -2505,26 +2572,36 @@ class CompanionApp:
             column = tk.Frame(mode_grid, bg=p["panel"], padx=int(4 * scale))
             column.pack(side="left", fill="both", expand=True)
             mode_columns.append(column)
-            pill_fill = p["accent"] if value == self.mode_var.get() else p["panel_alt"]
+            selected_mode = value == self.mode_var.get()
+            pill_fill = p["accent"] if selected_mode else p["panel_alt"]
+            selection_outline = p.get("selection_outline", p["button"])
             pill = RoundedButton(
                 column, text=title,
                 command=lambda selected=value: (self.mode_var.set(selected), self._on_mode_change()),
-                bg=pill_fill, fg=p["button"] if value == self.mode_var.get() else p["text"],
+                bg=pill_fill, fg=p["button"] if selected_mode else p["text"],
                 outside=p["panel"], activebackground=p["accent_edge"], activeforeground=p["button"],
                 font=self._ui_font(9, "bold"), padx=int(8 * scale), pady=int(9 * scale),
-                radius=max(12, int(15 * scale)), outline=p["outline"])
+                radius=max(12, int(15 * scale)),
+                outline=selection_outline if selected_mode else p["outline"])
             pill.pack(fill="x", pady=(0, int(7 * scale)))
             radio = pill
-            detail_card = RoundedFrame(column, fill=p["panel_alt"], outside=p["panel"],
-                                       outline=p["outline"], radius=max(12, int(17 * scale)),
-                                       padx=int(9 * scale), pady=int(11 * scale))
+            detail_fill = p["panel"] if selected_mode else p["panel_alt"]
+            detail_card = RoundedFrame(
+                column, fill=detail_fill, outside=p["panel"],
+                outline=selection_outline if selected_mode else p["outline"],
+                radius=max(12, int(17 * scale)),
+                padx=int(9 * scale), pady=int(11 * scale))
             detail_card.pack(fill="both", expand=True)
-            self._smart_label(detail_card, text=description, bg=p["panel_alt"], fg=p["text"],
-                     font=self._ui_font(9), wraplength=int(195 * scale), justify="center").pack(
-                         fill="x", expand=True)
-            self._smart_label(detail_card, text=detail, bg=p["panel_alt"], fg=p["muted"],
-                     font=self._ui_font(8), wraplength=int(195 * scale), justify="center").pack(
-                         fill="x", pady=(6, 0))
+            self._smart_label(
+                detail_card, text=description, bg=detail_fill, fg=p["text"],
+                font=self._ui_font(9), wraplength=int(195 * scale), justify="center").pack(
+                    fill="x", expand=True)
+            detail_hint = self._smart_label(
+                detail_card, text=detail, bg=detail_fill,
+                fg=p["text"] if selected_mode else p["muted"],
+                font=self._ui_font(8), wraplength=int(195 * scale), justify="center")
+            detail_hint._mode_unselected_fg = p["muted"]
+            detail_hint.pack(fill="x", pady=(6, 0))
             self.mode_buttons.append(radio)
             self.mode_card_frames[value] = (pill, detail_card, radio)
         self._bind_responsive_card_row(mode_grid, mode_columns, base_threshold=930, gap=9)
@@ -2544,13 +2621,21 @@ class CompanionApp:
         target_left.pack(side="left", fill="both", expand=True, padx=(0, 7))
         self._smart_label(target_left, text="Точка", bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(10)).pack(anchor="w")
-        target_entry_shell = RoundedFrame(target_left, fill=p["entry"], outside=p["panel_alt"],
-                                          outline=p["outline"], radius=9, padx=4, pady=2)
+        target_entry_shell = RoundedFrame(
+            target_left, fill=p["entry"], outside=p["panel_alt"],
+            outline=p["outline"], radius=9, padx=8, pady=5)
         target_entry_shell.pack(fill="x", pady=(6, 0))
-        target_entry = tk.Entry(target_entry_shell, textvariable=self.target_var, state="readonly",
-                                readonlybackground=p["entry"], fg=p["text"], relief="flat",
-                                font=self._number_font(9), bd=0, highlightthickness=0)
-        target_entry.pack(fill="x", ipady=4)
+        self.target_display_label = self._smart_label(
+            target_entry_shell, textvariable=self.target_var,
+            bg=p["entry"], fg=p["text"], font=self._number_font(9),
+            wraplength=max(150, int(320 * scale)), justify="left", anchor="w")
+        self.target_display_label.pack(fill="x", expand=True, padx=3, pady=2)
+        target_entry_shell.bind(
+            "<Configure>",
+            lambda event: self.target_display_label.configure(
+                wraplength=max(120, event.width - int(24 * scale))),
+            add="+",
+        )
         target_actions = tk.Frame(target_area, bg=p["panel"])
         target_actions.pack(side="right", fill="y")
         self.target_select_button = RoundedButton(
@@ -2571,15 +2656,15 @@ class CompanionApp:
         interval_box.pack(side="left", fill="both", expand=True, padx=(0, 7))
         self._smart_label(interval_box, text="Интервал (мс)", bg=p["panel_alt"], fg=p["text"],
                  font=self._ui_font(10)).pack(anchor="w")
-        interval_entry_shell = RoundedFrame(interval_box, fill=p["entry"], outside=p["panel_alt"],
-                                            outline=p["outline"], radius=9, padx=3, pady=2)
-        interval_entry_shell.pack(anchor="w", pady=(6, 0))
-        self.interval_spin = tk.Spinbox(
+        interval_entry_shell = RoundedFrame(
+            interval_box, fill=p["entry"], outside=p["panel_alt"],
+            outline=p["outline"], radius=9, padx=8, pady=5)
+        interval_entry_shell.pack(fill="x", expand=True, pady=(6, 0))
+        self.interval_spin = ttk.Spinbox(
             interval_entry_shell, from_=MIN_INTERVAL_MS, to=MAX_INTERVAL_MS, increment=10,
-            textvariable=self.interval_var, width=10, justify="center", relief="flat", bd=0,
-            bg=p["entry"], fg=p["text"], buttonbackground=p["accent"],
-            font=self._number_font(11), highlightthickness=0)
-        self.interval_spin.pack(anchor="w", ipady=3)
+            textvariable=self.interval_var, width=10, justify="center",
+            style="Companion.TSpinbox", font=self._number_font(11))
+        self.interval_spin.pack(fill="x", expand=True, padx=2, pady=2)
         self._smart_label(interval_box, text="100 мс ≈ 10 кликов/с", bg=p["panel_alt"], fg=p["muted"],
                  font=self._ui_font(8)).pack(anchor="w", pady=(4, 0))
         info = RoundedFrame(interval_row, fill=p["panel_alt"], outside=p["panel"],
@@ -2786,13 +2871,16 @@ class CompanionApp:
         self.auto_farm_switch.pack(anchor="e", padx=(0, 2), pady=2)
 
         language = self._setting_row(page, "Язык интерфейса", "Сейчас доступен русский язык.",
-                                     right_control_width=160)
-        language_combo_shell = RoundedFrame(language.control_box, fill=p["panel_alt"], outside=p["panel_alt"],
-                                            outline=p["outline"], radius=10, padx=3, pady=2)
-        language_combo_shell.pack(fill="x", expand=True, padx=(0, 0), pady=2)
-        self.language_combo = ttk.Combobox(language_combo_shell, textvariable=self.language_var,
-                                           values=("Русский", "English"), state="readonly", width=14)
-        self.language_combo.pack(fill="x")
+                                     right_control_width=190)
+        language_combo_shell = RoundedFrame(
+            language.control_box, fill=p["panel_alt"], outside=p["panel_alt"],
+            outline=p["outline"], radius=10, padx=7, pady=5)
+        language_combo_shell.pack(fill="x", expand=True, padx=(0, 0), pady=3)
+        self.language_combo = ttk.Combobox(
+            language_combo_shell, textvariable=self.language_var,
+            values=("Русский", "English"), state="readonly", width=14)
+        self.language_combo.pack(fill="x", expand=True, padx=2, pady=1)
+        self._style_combobox_popup(self.language_combo)
         self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
         # ttk.Combobox changes readonly values on wheel by default; keep the
         # language stable unless the user explicitly opens the dropdown.
@@ -2889,6 +2977,9 @@ class CompanionApp:
         RoundedButton(toolbar, text="Копировать всё", command=self._copy_all_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
                   outline=p["outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+        RoundedButton(toolbar, text="Копировать выделенное", command=self._copy_selected_logs,
+                  bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
+                  outline=p["outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Открыть папку логов", command=self._open_log_folder,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
                   outline=p["outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
@@ -2901,17 +2992,20 @@ class CompanionApp:
         text_frame.pack(fill="both", expand=True)
         self.log_text_widget = tk.Text(
             text_frame, bg=p["entry"], fg=p["text"], insertbackground=p["text"],
-            selectbackground=p["accent"], relief="flat", bd=0, highlightthickness=0,
+            selectbackground=p["accent"], selectforeground=p["button"],
+            relief="flat", bd=0, highlightthickness=0,
             wrap="word", font=("Consolas", max(8, int(9 * self.ui_scale))),
-            padx=10, pady=10, height=18, state="disabled")
-        log_scroll = tk.Scrollbar(text_frame, orient="vertical", command=self.log_text_widget.yview,
-                                  width=8, bg=p["track"], troughcolor=p["entry"], bd=0,
-                                  highlightthickness=0)
+            padx=10, pady=10, height=18, state="disabled", takefocus=True)
+        log_scroll = ttk.Scrollbar(
+            text_frame, orient="vertical", command=self.log_text_widget.yview,
+            style="Companion.Vertical.TScrollbar", width=9)
         self.log_text_widget.configure(yscrollcommand=log_scroll.set)
         self.log_text_widget.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
         self.log_text_widget.bind("<Control-c>", self._copy_selected_logs)
         self.log_text_widget.bind("<Control-C>", self._copy_selected_logs)
+        self.log_text_widget.bind("<<Copy>>", self._copy_selected_logs, add="+")
+        self.log_text_widget.bind("<Control-Insert>", self._copy_selected_logs)
         self.log_text_widget.bind("<Control-a>", self._select_all_logs)
         self.log_text_widget.bind("<Control-A>", self._select_all_logs)
         self.log_context_menu = tk.Menu(
@@ -3056,6 +3150,79 @@ class CompanionApp:
             except tk.TclError:
                 self._log_refresh_after_id = None
 
+    def _copy_content_to_clipboard(self, content: str, *, error_title: str = "Не удалось скопировать текст") -> str:
+        if not content:
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+            self.root.update_idletasks()
+        except tk.TclError as exc:
+            self.dialogs.showerror(error_title, str(exc), parent=self.root)
+        return "break"
+
+    def _copy_label_widget(self, widget) -> str:
+        getter = getattr(widget, "_companion_text_getter", None)
+        try:
+            content = str(getter()) if callable(getter) else str(widget.cget("text") or "")
+        except (tk.TclError, AttributeError, TypeError):
+            content = ""
+        return self._copy_content_to_clipboard(content)
+
+    def _show_text_copy_menu(self, event, widget=None) -> str:
+        self._copy_context_widget = widget or event.widget
+        menu = getattr(self, "_copy_text_menu", None)
+        if menu is None:
+            p = self.palette or self._palette()
+            menu = tk.Menu(
+                self.root, tearoff=0, bg=p["panel_alt"], fg=p["text"],
+                activebackground=p["accent"], activeforeground=p["button"],
+                relief="flat", bd=0,
+            )
+            menu.add_command(label=self._t("Копировать текст"), command=self._copy_context_widget_text)
+            self._copy_text_menu = menu
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _copy_context_widget_text(self) -> str:
+        widget = getattr(self, "_copy_context_widget", None)
+        if widget is None:
+            return "break"
+        return self._copy_label_widget(widget)
+
+    def _copy_focused_text(self, _event=None):
+        try:
+            widget = self.root.focus_get()
+        except (tk.TclError, AttributeError):
+            widget = None
+        if widget is None:
+            return None
+        if isinstance(widget, tk.Label):
+            return self._copy_label_widget(widget)
+        if isinstance(widget, tk.Canvas) and hasattr(widget, "_text"):
+            return self._copy_content_to_clipboard(str(widget._text))
+        if isinstance(widget, tk.Text):
+            try:
+                content = widget.get("sel.first", "sel.last")
+            except tk.TclError:
+                return None
+            return self._copy_content_to_clipboard(content)
+        text_entry_types = (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox, ttk.Combobox)
+        if isinstance(widget, text_entry_types):
+            try:
+                if not widget.selection_present():
+                    return None
+                start = widget.index("sel.first")
+                end = widget.index("sel.last")
+                content = widget.get()[start:end]
+            except (tk.TclError, AttributeError, TypeError, ValueError):
+                return None
+            return self._copy_content_to_clipboard(content)
+        return None
+
     def _copy_log_text(self, selection_only: bool = False) -> str:
         widget = getattr(self, "log_text_widget", None)
         if widget is None or not widget.winfo_exists():
@@ -3068,14 +3235,9 @@ class CompanionApp:
                     return "break"
             else:
                 content = widget.get("1.0", "end-1c")
-            if not content:
-                return "break"
-            self.root.clipboard_clear()
-            self.root.clipboard_append(content)
-            self.root.update_idletasks()
-        except tk.TclError as exc:
-            self.dialogs.showerror("Не удалось скопировать логи", str(exc), parent=self.root)
-        return "break"
+        except tk.TclError:
+            return "break"
+        return self._copy_content_to_clipboard(content, error_title="Не удалось скопировать логи")
 
     def _copy_all_logs(self) -> str:
         return self._copy_log_text(selection_only=False)
@@ -4678,8 +4840,16 @@ class CompanionApp:
         for value, widgets in getattr(self, "mode_card_frames", {}).items():
             pill, detail_card, radio = widgets
             selected = value == mode
-            pill.configure(bg=self.palette["accent"] if selected else self.palette["panel_alt"])
-            detail_card.configure(bg=self.palette["panel"] if selected else self.palette["panel_alt"])
+            detail_fill = self.palette["panel"] if selected else self.palette["panel_alt"]
+            selection_outline = self.palette.get("selection_outline", self.palette["button"])
+            pill.configure(
+                bg=self.palette["accent"] if selected else self.palette["panel_alt"],
+                outline=selection_outline if selected else self.palette["outline"],
+            )
+            detail_card.configure(
+                bg=detail_fill, fill=detail_fill,
+                outline=selection_outline if selected else self.palette["outline"],
+            )
             radio.configure(
                 bg=self.palette["accent"] if selected else self.palette["panel_alt"],
                 fg=self.palette["button"] if selected else self.palette["text"],
@@ -4687,7 +4857,11 @@ class CompanionApp:
                 selectcolor=self.palette["accent_edge"] if selected else self.palette["accent"],
             )
             for child in detail_card.winfo_children():
-                child.configure(bg=self.palette["panel"] if selected else self.palette["panel_alt"])
+                child.configure(bg=detail_fill)
+                if isinstance(child, tk.Label):
+                    original_fg = getattr(child, "_mode_unselected_fg", child.cget("fg"))
+                    child._mode_unselected_fg = original_fg
+                    child.configure(fg=self.palette["text"] if selected else original_fg)
         self._update_target_controls()
         if not self.running:
             if not clicker_enabled:
