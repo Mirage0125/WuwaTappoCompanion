@@ -57,14 +57,16 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('self.create_image(', source)
         self.assertNotIn('highlightthickness=2 if selected else 0', source)
 
-    def test_mixed_counter_text_keeps_the_companion_ui_font(self):
+    def test_companion_count_label_uses_the_regular_ui_font(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('use_numeric_font = bool(options.pop("numeric_font", True))', source)
+        self.assertIn('if not use_numeric_font:', source)
+        self.assertIn('font=self._ui_font(9), numeric_font=False', source)
+        # Preserve the pre-existing number-font behavior for balance counters.
         ui_font = ("Faberge", 9, "normal")
         self.assertEqual(
-            app.font_for_label_text(ui_font, "Lagu Sans", "Отправлено Companion: 0"),
-            ui_font,
-        )
-        self.assertEqual(
-            app.font_for_label_text(ui_font, "Lagu Sans", "123 456"),
+            app.font_for_label_text(ui_font, "Lagu Sans", "Баланс: 12345"),
             ("Lagu Sans", 9, "normal"),
         )
 
