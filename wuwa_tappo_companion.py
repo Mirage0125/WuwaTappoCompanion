@@ -2807,7 +2807,7 @@ class CompanionApp:
             canvas.create_oval(knob_x - knob_r, knob_y - knob_r,
                                knob_x + knob_r, knob_y + knob_r,
                                fill=p["button"], outline=p["selection_outline"],
-                               width=max(1.0, 1.0 * scale)
+                               width=max(1.0, 1.0 * scale))
             label_x = left + (right - left) * (0.72 if not enabled else 0.28)
             canvas.create_text(label_x, h / 2, text=self._t(switch_state_label(enabled)),
                                fill=p["button"], font=self._ui_font(8, "bold"),
