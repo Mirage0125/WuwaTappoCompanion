@@ -984,7 +984,7 @@ def write_autostart_launcher() -> Path:
     path = autostart_launcher_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(build_autostart_launcher_script(), encoding="utf-8")
+    temporary.write_text(build_autostart_launcher_script(), encoding="utf-16")
     temporary.replace(path)
     if not path.is_file() or path.stat().st_size == 0:
         raise OSError("Не удалось создать сценарий автозапуска Companion.")
@@ -992,25 +992,18 @@ def write_autostart_launcher() -> Path:
 
 
 def write_autostart_log(message: str) -> None:
-    """Append a best-effort diagnostic entry for a Companion autostart session."""
+    """Append a best-effort UTF-16 diagnostic entry shared with the VBScript launcher."""
     try:
+        path = autostart_log_path()
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        with autostart_log_path().open("a", encoding="utf-8") as stream:
-            stream.write(f"[{stamp}] {message}\n")
+        line = f"[{stamp}] {message}\r\n"
+        is_new = not path.exists() or path.stat().st_size == 0
+        with path.open("ab") as stream:
+            if is_new:
+                stream.write(b"\xff\xfe")
+            stream.write(line.encode("utf-16-le"))
     except OSError:
         pass
-
-
-def build_legacy_autostart_command() -> str:
-    """Return the direct command used by releases before the VBS bootstrap."""
-    if not IS_WINDOWS:
-        raise OSError("Автозапуск Windows доступен только в Windows.")
-    if getattr(sys, "frozen", False):
-        return subprocess.list2cmdline([str(Path(sys.executable).resolve())])
-    script = Path(__file__).resolve().with_name("Start.vbs")
-    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
-    wscript = system_root / "System32" / "wscript.exe"
-    return subprocess.list2cmdline([str(wscript), "//B", "//NoLogo", str(script)])
 
 
 def build_autostart_command() -> str:
