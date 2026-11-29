@@ -15,17 +15,33 @@ class UiPolishTests(unittest.TestCase):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
         self.assertIn('style.configure(\n            "Companion.Vertical.TScrollbar"', source)
-        self.assertIn('style.configure(\n            "Companion.TSpinbox"', source)
+        self.assertIn('style.configure(\n            "Companion.TEntry"', source)
         self.assertIn('content_scrollbar = ttk.Scrollbar(', source)
         self.assertIn('log_scroll = ttk.Scrollbar(', source)
-        self.assertIn('self.interval_spin = ttk.Spinbox(', source)
+        self.assertIn('self.interval_entry = ttk.Entry(', source)
+        self.assertNotIn('ttk.Spinbox(', source)
+        self.assertNotIn('interval_spin', source)
         self.assertNotIn('content_scrollbar = tk.Scrollbar(', source)
         self.assertNotIn('log_scroll = tk.Scrollbar(', source)
+        self.assertIn('disabledbackground=p["panel_alt"]', source)
+        self.assertIn('disabledforeground=p["muted"]', source)
         for marker in ('content_scrollbar = ttk.Scrollbar(', 'log_scroll = ttk.Scrollbar('):
             segment = source.split(marker, 1)[1].split(')', 1)[0]
             self.assertNotIn('width=', segment)
         scrollbar_style = source.split('"Companion.Vertical.TScrollbar",', 1)[1].split(')', 1)[0]
         self.assertIn('width=max(', scrollbar_style)
+
+    def test_selected_mode_description_uses_the_same_accent_surface(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('detail_fill = p["accent"] if selected_mode else p["panel_alt"]', source)
+        self.assertIn('detail_fill = self.palette["accent"] if selected else self.palette["panel_alt"]', source)
+
+    def test_accent_switches_and_navigation_use_dark_selection_outline(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('track_outline = p["selection_outline"]', source)
+        self.assertIn('highlightbackground=self.palette["selection_outline"]', source)
 
     def test_target_status_is_wrapped_inside_its_own_frame(self):
         from pathlib import Path
@@ -40,7 +56,7 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('outline=selection_outline if selected_mode else p["outline"]', source)
         self.assertIn('outline=selection_outline if selected else self.palette["outline"]', source)
         self.assertIn('child.configure(fg=self.palette["text"] if selected else original_fg)', source)
-        self.assertIn('detail_fill = self.palette["panel"] if selected else self.palette["panel_alt"]', source)
+        self.assertIn('detail_fill = self.palette["accent"] if selected else self.palette["panel_alt"]', source)
 
     def test_smart_labels_offer_ctrl_c_and_context_menu_copy(self):
         from pathlib import Path
