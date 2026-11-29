@@ -242,7 +242,14 @@ class UiPreferenceTests(unittest.TestCase):
         root = SimpleNamespace(
             clipboard_clear=Mock(), clipboard_append=Mock(), update_idletasks=Mock()
         )
-        fake = SimpleNamespace(log_text_widget=widget, root=root)
+        fake = SimpleNamespace(
+            log_text_widget=widget,
+            root=root,
+            dialogs=SimpleNamespace(showerror=Mock()),
+        )
+        fake._copy_content_to_clipboard = lambda content, error_title="Не удалось скопировать текст": (
+            app.CompanionApp._copy_content_to_clipboard(fake, content, error_title=error_title)
+        )
         result = app.CompanionApp._copy_log_text(fake, selection_only=False)
         self.assertEqual(result, "break")
         self.assertEqual(widget.assertion, ("1.0", "end-1c"))
