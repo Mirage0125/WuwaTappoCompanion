@@ -41,9 +41,11 @@ class ClickFileCacheTests(unittest.TestCase):
             root = Path(tmp)
             path = root / "com.kuro.wuwatappo.global" / "cumulative_click_global.dat"
             self.write_click(path, 10)
+            os.utime(path, ns=(100_000_000_000, 100_000_000_000))
             cache = app.ClickFileCache(discovery_interval=10.0)
             first = cache.get_snapshot(root, now=0.0)
             self.write_click(path, 25)
+            os.utime(path, ns=(200_000_000_000, 200_000_000_000))
             second = cache.get_snapshot(root, now=1.0)
             self.assertEqual(first.count, 10)
             self.assertEqual(second.count, 25)
@@ -127,18 +129,20 @@ class ProcessWatcherTests(unittest.TestCase):
             mock.patch.object(app, "kernel32", kernel),
             mock.patch.object(app, "get_tappo_process_ids", return_value=list(pids)),
         ]
-        for patcher in patches:
+        for patcher in patches[:-1]:
             patcher.start()
             self.addCleanup(patcher.stop)
+        pid_mock = patches[-1].start()
+        self.addCleanup(patches[-1].stop)
         self.addCleanup(watcher.close)
-        return watcher, kernel, patches[-1]
+        return watcher, kernel, pid_mock
 
     def test_repeated_liveness_checks_do_not_rescan_all_processes(self):
         watcher, kernel, pid_patch = self.make_watcher()
         self.assertTrue(watcher.refresh())
         for _ in range(25):
             self.assertTrue(watcher.is_running())
-        self.assertEqual(pid_patch.mock.call_count, 1)
+        self.assertEqual(pid_mock.call_count, 1)
         self.assertEqual(len(kernel.open_calls), 1)
         self.assertEqual(len(kernel.wait_calls), 26)
 
