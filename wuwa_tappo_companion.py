@@ -1755,6 +1755,8 @@ class CompanionApp:
         self._pending_exe_update: Optional[Path] = None
         self._update_download_busy = False
         self._update_install_started = False
+        self._update_installer_status_path: Optional[Path] = None
+        self._update_installer_output_path: Optional[Path] = None
         self._update_installer_process: Optional[subprocess.Popen] = None
         self._update_installer_ready_path: Optional[Path] = None
         self._update_installer_started_at: Optional[float] = None
