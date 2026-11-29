@@ -46,6 +46,9 @@ UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 # This application independently implements a read-only reader for that format.
 CLICK_XOR_KEY = b"kuro-mc-cumulative-click-v1"
 CLICK_FILE_PATTERN = "cumulative_click_*.dat"
+CLICK_FILE_DISCOVERY_INTERVAL_SECONDS = 10.0
+CLICK_FILE_EMPTY_RETRY_SECONDS = 2.0
+SESSION_COUNT_UI_INTERVAL_SECONDS = 0.2  # Maximum 5 Tkinter counter updates per second.
 TAPPO_EXE_NAMES = {"wuwatappo.exe", "wuwa tappo.exe"}
 
 
@@ -764,6 +767,113 @@ def find_click_file(appdata: Optional[Path] = None) -> Optional[ClickSnapshot]:
     return max(candidates, key=lambda item: item.modified_ns) if candidates else None
 
 
+class ClickFileCache:
+    """Cache the active click-stat file and read it only when its metadata changes."""
+
+    def __init__(
+        self,
+        discovery_interval: float = CLICK_FILE_DISCOVERY_INTERVAL_SECONDS,
+        empty_retry_interval: float = CLICK_FILE_EMPTY_RETRY_SECONDS,
+    ) -> None:
+        self.discovery_interval = max(0.1, float(discovery_interval))
+        self.empty_retry_interval = max(0.1, float(empty_retry_interval))
+        self._root: Optional[Path] = None
+        self._last_discovery: Optional[float] = None
+        self._snapshot: Optional[ClickSnapshot] = None
+        self._signature: Optional[tuple[int, int, int]] = None
+
+    @staticmethod
+    def _signature_for(path: Path) -> Optional[tuple[int, int, int]]:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        ctime_ns = getattr(stat, "st_ctime_ns", int(stat.st_ctime * 1_000_000_000))
+        return (int(stat.st_mtime_ns), int(ctime_ns), int(stat.st_size))
+
+    def _read_consistent(
+        self, path: Path
+    ) -> tuple[Optional[ClickSnapshot], Optional[tuple[int, int, int]]]:
+        for _attempt in range(2):
+            before = self._signature_for(path)
+            if before is None:
+                return None, None
+            snapshot = read_click_file(path)
+            after = self._signature_for(path)
+            if before == after:
+                return snapshot, after
+        return None, after
+
+    def _discover(self, root: Path, now: float) -> Optional[ClickSnapshot]:
+        self._last_discovery = now
+        self._snapshot = None
+        self._signature = None
+        if not root.is_dir():
+            return None
+        candidates: list[tuple[int, Path]] = []
+        try:
+            folders = list(root.glob("com.kuro.wuwatappo.*"))
+        except OSError:
+            return None
+        for folder in folders:
+            if not folder.is_dir():
+                continue
+            try:
+                paths = list(folder.glob(CLICK_FILE_PATTERN))
+            except OSError:
+                continue
+            for path in paths:
+                signature = self._signature_for(path)
+                if signature is not None:
+                    candidates.append((signature[0], path))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _modified_ns, path in candidates:
+            snapshot, signature = self._read_consistent(path)
+            if snapshot is not None and signature is not None:
+                self._snapshot = snapshot
+                self._signature = signature
+                break
+        return self._snapshot
+
+    def get_snapshot(
+        self,
+        appdata: Optional[Path] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[ClickSnapshot]:
+        root = Path(appdata) if appdata is not None else Path(os.environ.get("APPDATA", ""))
+        current_time = time.monotonic() if now is None else float(now)
+        if self._root != root:
+            self._root = root
+            self._last_discovery = None
+            self._snapshot = None
+            self._signature = None
+        if self._last_discovery is None:
+            return self._discover(root, current_time)
+        if self._snapshot is None:
+            if current_time - self._last_discovery >= self.empty_retry_interval:
+                return self._discover(root, current_time)
+            return None
+        current_signature = self._signature_for(self._snapshot.path)
+        if current_signature is None:
+            return self._discover(root, current_time)
+        if current_signature != self._signature:
+            updated, updated_signature = self._read_consistent(self._snapshot.path)
+            if updated is None or updated_signature is None:
+                return self._discover(root, current_time)
+            self._snapshot = updated
+            self._signature = updated_signature
+        if current_time - self._last_discovery >= self.discovery_interval:
+            return self._discover(root, current_time)
+        return self._snapshot
+
+    def reset(self) -> None:
+        self._root = None
+        self._last_discovery = None
+        self._snapshot = None
+        self._signature = None
+
+
 def settings_path() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     folder = base / "WuwaTappoCompanion"
@@ -1136,6 +1246,14 @@ IS_WINDOWS = os.name == "nt"
 if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    PROCESS_SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0x00000000
+    WAIT_TIMEOUT = 0x00000102
+    WAIT_FAILED = 0xFFFFFFFF
 
     try:
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
@@ -1256,6 +1374,74 @@ def is_tappo_running() -> bool:
     return bool(get_tappo_process_ids())
 
 
+class TappoProcessWatcher:
+    """Track Tappo process handles between periodic process-list refreshes."""
+
+    def __init__(self) -> None:
+        self._handles: dict[int, object] = {}
+        self._fallback_pids: set[int] = set()
+        self._known_pids: set[int] = set()
+
+    def refresh(self) -> bool:
+        if not IS_WINDOWS:
+            self.close()
+            self._known_pids.clear()
+            return False
+        current_pids = set(get_tappo_process_ids())
+        for pid, handle in list(self._handles.items()):
+            state = kernel32.WaitForSingleObject(handle, 0)
+            if pid not in current_pids or state == WAIT_OBJECT_0:
+                kernel32.CloseHandle(handle)
+                self._handles.pop(pid, None)
+                self._fallback_pids.discard(pid)
+            elif state == WAIT_FAILED:
+                kernel32.CloseHandle(handle)
+                self._handles.pop(pid, None)
+                self._fallback_pids.add(pid)
+        self._fallback_pids.intersection_update(current_pids)
+        for pid in current_pids:
+            if pid in self._handles or pid in self._fallback_pids:
+                continue
+            handle = kernel32.OpenProcess(PROCESS_SYNCHRONIZE, False, pid)
+            if handle:
+                self._handles[pid] = handle
+            else:
+                self._fallback_pids.add(pid)
+        self._known_pids = current_pids
+        return self.is_running()
+
+    def is_running(self) -> bool:
+        if not IS_WINDOWS:
+            return False
+        for pid, handle in list(self._handles.items()):
+            state = kernel32.WaitForSingleObject(handle, 0)
+            if state == WAIT_TIMEOUT:
+                return True
+            if state == WAIT_OBJECT_0:
+                kernel32.CloseHandle(handle)
+                self._handles.pop(pid, None)
+                self._known_pids.discard(pid)
+                self._fallback_pids.discard(pid)
+            elif state == WAIT_FAILED:
+                kernel32.CloseHandle(handle)
+                self._handles.pop(pid, None)
+                self._fallback_pids.add(pid)
+        if self._fallback_pids:
+            return is_tappo_running()
+        return False
+
+    def close(self) -> None:
+        if IS_WINDOWS:
+            for handle in list(self._handles.values()):
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+        self._handles.clear()
+        self._fallback_pids.clear()
+        self._known_pids.clear()
+
+
 def request_tappo_close(process_ids: list[int] | tuple[int, ...]) -> int:
     """Ask visible Tappo windows to close normally; never force-terminate the process."""
     if not IS_WINDOWS:
@@ -1326,6 +1512,9 @@ class RoundedFrame(tk.Frame):
         self._round_outline = outline
         self._round_radius = radius
         self._round_border_width = max(0.5, float(border_width))
+        self._round_surface_item = None
+        self._round_geometry_key = None
+        self._round_style_key = None
         self._round_canvas = tk.Canvas(self, bg=outside, bd=0,
                                        highlightthickness=0, takefocus=0)
         # Draw through the Frame's inner padding. The default "inside" mode
@@ -1370,35 +1559,52 @@ class RoundedFrame(tk.Frame):
         canvas = self._round_canvas
         width = max(1, event.width if event is not None else canvas.winfo_width())
         height = max(1, event.height if event is not None else canvas.winfo_height())
-        left, top, right, bottom = rounded_frame_outline_bounds(
+        geometry_key = (
             width, height, self._round_padx, self._round_pady,
-            self._round_border_width,
+            self._round_radius, self._round_border_width,
         )
-        radius = max(2.0, min(float(self._round_radius), (right-left)/2, (bottom-top)/2))
-        points = [(left + radius, top), (right - radius, top)]
-        corners = (
-            (right-radius, top+radius, -90, 0),
-            (right-radius, bottom-radius, 0, 90),
-            (left+radius, bottom-radius, 90, 180),
-            (left+radius, top+radius, 180, 270),
-        )
-        import math
-        for cx, cy, start_deg, end_deg in corners:
-            for step in range(1, 25):
-                angle = math.radians(start_deg + (end_deg-start_deg)*step/24)
-                points.append((cx + radius*math.cos(angle), cy + radius*math.sin(angle)))
-            if end_deg == 0:
-                points.append((right, bottom-radius))
-            elif end_deg == 90:
-                points.append((left+radius, bottom))
-            elif end_deg == 180:
-                points.append((left, top+radius))
-        flat = [coordinate for point in points for coordinate in point]
-        canvas.delete("round-surface")
-        canvas.create_polygon(*flat, fill=self._round_fill, outline=self._round_outline,
-                              width=self._round_border_width, smooth=False,
-                              joinstyle="round", tags="round-surface")
-        canvas.tk.call("lower", canvas._w)
+        style_key = (self._round_fill, self._round_outline, self._round_border_width)
+        if self._round_surface_item is None or geometry_key != self._round_geometry_key:
+            left, top, right, bottom = rounded_frame_outline_bounds(
+                width, height, self._round_padx, self._round_pady, self._round_border_width,
+            )
+            radius = max(2.0, min(float(self._round_radius), (right-left)/2, (bottom-top)/2))
+            points = [(left + radius, top), (right - radius, top)]
+            corners = (
+                (right-radius, top+radius, -90, 0),
+                (right-radius, bottom-radius, 0, 90),
+                (left+radius, bottom-radius, 90, 180),
+                (left+radius, top+radius, 180, 270),
+            )
+            import math
+            for cx, cy, start_deg, end_deg in corners:
+                for step in range(1, 25):
+                    angle = math.radians(start_deg + (end_deg-start_deg)*step/24)
+                    points.append((cx + radius*math.cos(angle), cy + radius*math.sin(angle)))
+                if end_deg == 0:
+                    points.append((right, bottom-radius))
+                elif end_deg == 90:
+                    points.append((left+radius, bottom))
+                elif end_deg == 180:
+                    points.append((left, top+radius))
+            flat = [coordinate for point in points for coordinate in point]
+            if self._round_surface_item is None:
+                self._round_surface_item = canvas.create_polygon(
+                    *flat, fill=self._round_fill, outline=self._round_outline,
+                    width=self._round_border_width, smooth=False,
+                    joinstyle="round", tags="round-surface",
+                )
+                canvas.tk.call("lower", canvas._w)
+            else:
+                canvas.coords(self._round_surface_item, *flat)
+            self._round_geometry_key = geometry_key
+        if style_key != self._round_style_key:
+            if self._round_surface_item is not None:
+                canvas.itemconfigure(
+                    self._round_surface_item, fill=self._round_fill,
+                    outline=self._round_outline, width=self._round_border_width,
+                )
+            self._round_style_key = style_key
 
 
 
@@ -1441,6 +1647,11 @@ class RoundedButton(tk.Canvas):
         self._compound = compound
         self._image_gap = max(6, int(self._padx * 0.6))
         self._hovered = False
+        self._shape_item = None
+        self._image_item = None
+        self._text_item = None
+        self._geometry_key = None
+        self._style_key = None
         super().__init__(parent, bg=self._outside, bd=0, highlightthickness=0,
                          cursor=cursor, takefocus=True, **kwargs)
         self._refresh_font()
@@ -1476,7 +1687,10 @@ class RoundedButton(tk.Canvas):
 
     def _refresh_text(self, *_):
         if self._textvariable is not None:
-            self._text = str(self._textvariable.get())
+            new_text = str(self._textvariable.get())
+            if new_text == self._text:
+                return
+            self._text = new_text
             self._refresh_font()
             preferred_width, _ = self._preferred_size()
             super().configure(width=preferred_width)
@@ -1495,24 +1709,11 @@ class RoundedButton(tk.Canvas):
         outline = self._disabled_outline if self._state == "disabled" else self._outline
         inset = self.OUTLINE_WIDTH / 2.0 + 0.5
         radius = min(float(self._radius), (height - 2*inset) / 2, (width - 2*inset) / 2)
-        left, top, right, bottom = inset, inset, width-inset, height-inset
-        import math
-        points = []
-        for cx, cy, start in ((left+radius, top+radius, 180),
-                              (right-radius, top+radius, 270),
-                              (right-radius, bottom-radius, 0),
-                              (left+radius, bottom-radius, 90)):
-            for step in range(25):
-                angle = math.radians(start + step * 90 / 24)
-                points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
-        coords = [value for point in points for value in point]
-        self.delete("all")
-        self.create_polygon(*coords, fill=fill, outline=outline,
-                             width=self.OUTLINE_WIDTH, smooth=False,
-                             joinstyle="round", tags="rounded-button")
-        if self._image is not None and self._compound == "left":
-            image_width = self._image.width()
-            text_width = self._font_obj.measure(self._text)
+        show_image = self._image is not None and self._compound == "left"
+        image_width = self._image.width() if show_image else 0
+        image_height = self._image.height() if show_image else 0
+        text_width = self._font_obj.measure(self._text)
+        if show_image:
             content_width = image_width + self._image_gap + text_width
             if self._anchor == "w":
                 content_left = self._padx
@@ -1520,21 +1721,84 @@ class RoundedButton(tk.Canvas):
                 content_left = width - self._padx - content_width
             else:
                 content_left = (width - content_width) / 2
-            self.create_image(
-                content_left + image_width / 2, height / 2,
-                image=self._image, anchor="center", tags="rounded-button-icon",
-            )
-            self.create_text(
-                content_left + image_width + self._image_gap, height / 2,
-                text=self._text, fill=fg, font=self._font_obj,
-                anchor="w", tags="rounded-button-text",
-            )
+            image_coords = (content_left + image_width / 2, height / 2)
+            text_coords = (content_left + image_width + self._image_gap, height / 2)
+            text_anchor = "w"
         else:
             x = width / 2 if self._anchor == "center" else (
                 self._padx if self._anchor == "w" else width-self._padx
             )
-            self.create_text(x, height / 2, text=self._text, fill=fg, font=self._font_obj,
-                             anchor=self._anchor, tags="rounded-button-text")
+            image_coords = None
+            text_coords = (x, height / 2)
+            text_anchor = self._anchor
+
+        geometry_key = (
+            width, height, radius, self._anchor, self._padx, self._pady,
+            show_image, image_width, image_height, text_width, self._compound,
+        )
+        if geometry_key != self._geometry_key:
+            left, top, right, bottom = inset, inset, width-inset, height-inset
+            import math
+            points = []
+            for cx, cy, start in ((left+radius, top+radius, 180),
+                                  (right-radius, top+radius, 270),
+                                  (right-radius, bottom-radius, 0),
+                                  (left+radius, bottom-radius, 90)):
+                for step in range(25):
+                    angle = math.radians(start + step * 90 / 24)
+                    points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+            coords = [value for point in points for value in point]
+            if self._shape_item is None:
+                self._shape_item = self.create_polygon(
+                    *coords, fill=fill, outline=outline, width=self.OUTLINE_WIDTH,
+                    smooth=False, joinstyle="round", tags="rounded-button",
+                )
+            else:
+                self.coords(self._shape_item, *coords)
+            if self._text_item is None:
+                self._text_item = self.create_text(
+                    *text_coords, text=self._text, fill=fg, font=self._font_obj,
+                    anchor=text_anchor, tags="rounded-button-text",
+                )
+            else:
+                self.coords(self._text_item, *text_coords)
+            if show_image:
+                if self._image_item is None:
+                    self._image_item = self.create_image(
+                        *image_coords, image=self._image, anchor="center",
+                        tags="rounded-button-icon",
+                    )
+                else:
+                    self.coords(self._image_item, *image_coords)
+            self._geometry_key = geometry_key
+
+        if show_image:
+            if self._image_item is None:
+                self._image_item = self.create_image(
+                    *image_coords, image=self._image, anchor="center",
+                    tags="rounded-button-icon",
+                )
+            self.coords(self._image_item, *image_coords)
+            self.itemconfigure(self._image_item, image=self._image, state="normal")
+        elif self._image_item is not None:
+            self.itemconfigure(self._image_item, state="hidden")
+
+        style_key = (
+            fill, outline, fg, self._font_obj, self._text, text_anchor,
+            id(self._image) if show_image else None,
+        )
+        if style_key != self._style_key:
+            if self._shape_item is not None:
+                self.itemconfigure(
+                    self._shape_item, fill=fill, outline=outline, width=self.OUTLINE_WIDTH,
+                )
+            if self._text_item is not None:
+                self.itemconfigure(
+                    self._text_item, text=self._text, fill=fg,
+                    font=self._font_obj, anchor=text_anchor, state="normal",
+                )
+            self._style_key = style_key
+
 
     def _on_enter(self, _event=None):
         self._hovered = True
@@ -1687,8 +1951,14 @@ class CompanionApp:
         self.closing = False
         self.stop_event = threading.Event()
         self.click_count = 0
+        self._session_count_lock = threading.Lock()
+        self._session_count_pending: Optional[int] = None
+        self._session_count_callback_pending = False
+        self._session_count_last_rendered_at = 0.0
+        self._session_count_generation = 0
 
         self.snapshot: Optional[ClickSnapshot] = None
+        self.click_file_cache = ClickFileCache()
         self.last_monitor_check = 0.0
         self.tappo_running = False
         self.hotkey_thread: Optional[threading.Thread] = None
@@ -5110,7 +5380,7 @@ class CompanionApp:
             self.monitor_dot.configure(fg=self.palette.get("warning", "#d97706"))
         self._refresh_tappo_launch_controls()
 
-        snapshot = find_click_file()
+        snapshot = self.click_file_cache.get_snapshot()
         if snapshot is not None:
             self.snapshot = snapshot
             self.clicks_var.set(f"{snapshot.count:,}".replace(",", " "))
@@ -5356,6 +5626,11 @@ class CompanionApp:
         self._save_settings()
         self.active_mode = mode
         self.click_count = 0
+        with self._session_count_lock:
+            self._session_count_generation += 1
+            self._session_count_pending = None
+            self._session_count_callback_pending = False
+            self._session_count_last_rendered_at = 0.0
         self.session_count_var.set("Отправлено Companion: 0" if run_clicker else "Автокликер выключен")
         self.running = True
         self.stop_event.clear()
@@ -5777,6 +6052,7 @@ class CompanionApp:
         next_click = time.perf_counter() + 0.6
         next_process_check = 0.0
         next_cdp_retry = 0.0
+        process_watcher = TappoProcessWatcher()
         tappo_running = False
         count = 0
         session = None
@@ -5795,7 +6071,7 @@ class CompanionApp:
             while not self.stop_event.is_set():
                 now = time.perf_counter()
                 if now >= next_process_check:
-                    tappo_running = is_tappo_running()
+                    tappo_running = process_watcher.refresh()
                     next_process_check = now + 1.0
                     if not tappo_running:
                         status = "Пауза · оригинальный Wuwa Tappo не запущен"
@@ -5821,7 +6097,8 @@ class CompanionApp:
                     break
                 if self.stop_event.is_set():
                     break
-                if not is_tappo_running():
+                if not process_watcher.is_running():
+                    tappo_running = False
                     next_process_check = 0.0
                     continue
 
@@ -5909,10 +6186,7 @@ class CompanionApp:
                         continue
 
                 count += 1
-                try:
-                    self.root.after(0, self._update_session_count, count)
-                except tk.TclError:
-                    break
+                self._queue_session_count_update(count)
                 next_click += interval_s
                 now = time.perf_counter()
                 if next_click < now - interval_s:
@@ -5923,17 +6197,54 @@ class CompanionApp:
             except tk.TclError:
                 pass
         finally:
+            self._queue_session_count_update(count, force=True)
             if session is not None:
                 try:
                     session.close()
                 except Exception:
                     pass
+            process_watcher.close()
             if IS_WINDOWS:
                 kernel32.SetThreadExecutionState(ES_CONTINUOUS)
 
     def _set_click_status(self, message: str) -> None:
         if not self.closing:
             self.status_var.set(message)
+
+    def _queue_session_count_update(self, count: int, force: bool = False) -> None:
+        """Coalesce click counts and refresh Tkinter at most five times per second."""
+        if self.closing:
+            return
+        with self._session_count_lock:
+            generation = self._session_count_generation
+            self._session_count_pending = count
+            if self._session_count_callback_pending:
+                return
+            elapsed = time.perf_counter() - self._session_count_last_rendered_at
+            remaining = 0.0 if force else max(
+                0.0, SESSION_COUNT_UI_INTERVAL_SECONDS - elapsed
+            )
+            delay_ms = max(0, int(remaining * 1000.0 + 0.999))
+            self._session_count_callback_pending = True
+        try:
+            self.root.after(delay_ms, self._flush_session_count_update, generation)
+        except tk.TclError:
+            with self._session_count_lock:
+                if generation == self._session_count_generation:
+                    self._session_count_callback_pending = False
+                    self._session_count_pending = None
+
+    def _flush_session_count_update(self, generation: int) -> None:
+        """Apply the latest queued count; discard callbacks from older runs."""
+        with self._session_count_lock:
+            if generation != self._session_count_generation:
+                return
+            count = self._session_count_pending
+            self._session_count_pending = None
+            self._session_count_callback_pending = False
+            self._session_count_last_rendered_at = time.perf_counter()
+        if count is not None and not self.closing:
+            self._update_session_count(count)
 
     def _update_session_count(self, count: int) -> None:
         if not self.closing:
