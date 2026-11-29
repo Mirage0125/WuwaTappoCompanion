@@ -284,6 +284,13 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("$restartProcess = Start-Process -FilePath $TargetExePath", source)
         self.assertIn("Предыдущий EXE восстановлен из резервной копии", source)
         self.assertIn("Запущена текущая версия Companion после ошибки", source)
+        self.assertIn('Write-UpdateLog "EXE updater script started;', source)
+
+        app_source = (root / "wuwa_tappo_companion.py").read_text(encoding="utf-8-sig")
+        self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
+        self.assertIn("stdout=output_stream", app_source)
+        self.assertIn("stderr=subprocess.STDOUT", app_source)
+        self.assertIn("Вывод PowerShell:", app_source)
 
 if __name__ == "__main__":
     unittest.main()
