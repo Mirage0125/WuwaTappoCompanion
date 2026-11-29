@@ -19,6 +19,7 @@ $backup = $null
 $replacementStarted = $false
 $restartProcess = $null
 try {
+    Write-UpdateLog "EXE updater script started; pid=$PID; version=$ExpectedVersion; target=$TargetExePath; archive=$ArchivePath; ready=$ReadyPath"
     $TargetExePath = [System.IO.Path]::GetFullPath($TargetExePath)
     $ArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
     if (-not (Test-Path -LiteralPath $TargetExePath -PathType Leaf)) { throw "Установленный Companion EXE не найден: $TargetExePath" }
