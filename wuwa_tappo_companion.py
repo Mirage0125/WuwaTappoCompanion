@@ -1930,8 +1930,8 @@ class CompanionApp:
             "relief": "flat",
             "bd": 0,
             "highlightthickness": px(1),
-            "highlightbackground": p["outline"],
-            "highlightcolor": p["accent_edge"],
+            "highlightbackground": p["selection_outline"],
+            "highlightcolor": p["selection_outline"],
             "font": self._ui_font(9, "bold"),
             "cursor": "hand2",
             "takefocus": True,
@@ -2526,12 +2526,12 @@ class CompanionApp:
         self.launch_tappo_button.pack(side="left", fill="x", expand=True)
         self.select_tappo_button = RoundedButton(
             launch_row, text="Выбрать файл…", command=self.choose_tappo_executable,
-            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
             padx=int(11 * scale), pady=int(9 * scale), font=self._ui_font(9), cursor="hand2")
         self.select_tappo_button.pack(side="left", padx=(int(8 * scale), 0))
         self.legacy_cleanup_button = RoundedButton(
             launch_row, text="Проверить зависшую запись CDP", command=self.cleanup_legacy_cdp_setup,
-            bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
             padx=int(8 * scale), pady=int(9 * scale), font=self._ui_font(8), cursor="hand2")
         launch_hint = self._smart_label(
             launch, text="Для баланса и таймеров запускай Tappo этой кнопкой. Windows может запросить UAC.",
@@ -2655,7 +2655,7 @@ class CompanionApp:
         self.target_select_button.pack(fill="x", pady=(0, 5))
         self.target_clear_button = RoundedButton(
             target_actions, text="Сбросить", command=self.clear_target,
-            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
             disabledbackground=p["panel"], disabledforeground=p["muted"],
             font=self._ui_font(9), padx=10, pady=7, cursor="hand2")
         self.target_clear_button.pack(fill="x")
@@ -2852,7 +2852,7 @@ class CompanionApp:
         self.hotkey_reset_button = RoundedButton(
             hotkey_actions, text="По умолчанию", command=self._reset_hotkey,
             bg=p["panel"], fg=p["text"], activebackground=p["accent"], outside=p["panel_alt"],
-            outline=p["outline"], radius=12, padx=9, pady=7, cursor="hand2",
+            outline=p["selection_outline"], radius=12, padx=9, pady=7, cursor="hand2",
             font=self._ui_font(8, "bold"))
         self.hotkey_reset_button.pack(side="left", padx=(0, 6))
         self.hotkey_button = RoundedButton(
@@ -2937,7 +2937,7 @@ class CompanionApp:
             update_controls, text=self._t("Перезагрузить компаньона"),
             command=self._restart_companion,
             bg=p["panel"], fg=p["text"], activebackground=p["accent"],
-            outside=p["panel_alt"], outline=p["outline"], radius=12,
+            outside=p["panel_alt"], outline=p["selection_outline"], radius=12,
             padx=10, pady=7, font=self._ui_font(8, "bold"), cursor="hand2")
         self.restart_companion_button.pack(fill="x", expand=True, pady=(4, 0))
         self.update_check_status_label = self._smart_label(
@@ -2976,7 +2976,7 @@ class CompanionApp:
         self.legacy_cleanup_button_settings = RoundedButton(
             safety, text="Проверить и очистить зависшую запись CDP",
             command=self.cleanup_legacy_cdp_setup, bg=p["panel_alt"], fg=p["warning"],
-            activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12, padx=10, pady=7,
+            activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12, padx=10, pady=7,
             font=self._ui_font(9), cursor="hand2")
         self.legacy_cleanup_button_settings.pack(anchor="w")
 
@@ -2990,13 +2990,13 @@ class CompanionApp:
                   outline=p["selection_outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left")
         RoundedButton(toolbar, text="Копировать всё", command=self._copy_all_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["selection_outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Копировать выделенное", command=self._copy_selected_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["selection_outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Открыть папку логов", command=self._open_log_folder,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["selection_outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         panel = self._panel(page, padx=8, pady=8)
         panel.pack(fill="both", expand=True)
         text_shell = RoundedFrame(panel, fill=p["entry"], outside=p["panel"],
@@ -3227,7 +3227,7 @@ class CompanionApp:
             except tk.TclError:
                 return None
             return self._copy_content_to_clipboard(content)
-        text_entry_types = (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox, ttk.Combobox)
+        text_entry_types = (tk.Entry, ttk.Entry, ttk.Combobox)
         if isinstance(widget, text_entry_types):
             try:
                 if not widget.selection_present():
