@@ -211,8 +211,8 @@ class ElevationHelperTests(unittest.TestCase):
                             clear=False,
                         ):
                             script = companion.build_autostart_launcher_script()
-            self.assertIn(f'appPath = "{app}"', script)
-            self.assertIn(f'workingDirectory = "{root}"', script)
+            self.assertIn(f'appPath = "{app.resolve()}"', script)
+            self.assertIn(f'workingDirectory = "{root.resolve()}"', script)
             self.assertIn('shell.CurrentDirectory = workingDirectory', script)
             self.assertIn('" --autostart-launch"', script)
             self.assertIn("LAUNCH DISPATCHED", script)
