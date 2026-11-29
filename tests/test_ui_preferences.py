@@ -129,19 +129,24 @@ class UiPreferenceTests(unittest.TestCase):
         self.assertIn('load_companion_photo(filename)', source)
         self.assertNotIn('logo_holder, text="Companion"', source)
         self.assertIn("self.logo_image = logo", source)
-        self.assertTrue((asset_parts / "01.b64").is_file())
-        self.assertTrue((asset_parts / "10.b64").is_file())
+        for index in range(1, 11):
+            self.assertTrue((asset_parts / f"{index:02d}.b64").is_file())
 
-    def test_exe_build_requires_and_bundles_companion_artwork_and_updater(self):
+    def test_exe_build_requires_full_asset_bundle_and_runtime_helpers_without_exe_powershell_updater(self):
         from pathlib import Path
         root = Path(app.__file__).resolve().parent
         build_script = (root / "Build_EXE.bat").read_text(encoding="utf-8-sig")
         self.assertIn('"assets;assets"', build_script)
         self.assertIn('"scripts;scripts"', build_script)
-        self.assertIn('assets\\ui_bundle_parts\\01.b64', build_script)
-        self.assertIn('scripts\\auto_update_exe.ps1', build_script)
+        self.assertIn("for %%I in (01 02 03 04 05 06 07 08 09 10)", build_script)
+        self.assertIn('Launch_Tappo_Elevated.ps1', build_script)
+        self.assertIn('Cleanup_Legacy_CDP.ps1', build_script)
+        self.assertIn('scripts\\restart_companion.ps1', build_script)
+        self.assertNotIn('scripts\\auto_update_exe.ps1', build_script)
         self.assertIn(":missing_logo", build_script)
-        self.assertTrue((root / "scripts" / "auto_update_exe.ps1").is_file())
+        self.assertIn(":missing_launch_helper", build_script)
+        self.assertIn(":missing_cdp_cleanup", build_script)
+        self.assertFalse((root / "scripts" / "auto_update_exe.ps1").exists())
 
     def test_manual_update_button_is_present_and_uses_the_same_release_checker(self):
         from pathlib import Path
@@ -375,14 +380,41 @@ class UiPreferenceTests(unittest.TestCase):
             "auto_install_updates_opt_in": False,
         }))
 
-    def test_release_contains_full_exe_updater_and_image_bundle(self):
+    def test_release_omits_deleted_exe_powershell_updater_and_keeps_image_bundle(self):
         from pathlib import Path
         root = Path(app.__file__).resolve().parent
         package_script = (root / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
         workflow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn("'scripts/auto_update_exe.ps1'", package_script)
-        self.assertIn("WuwaTappo_Companion_v${{ env.RELEASE_VERSION }}_Windows_x64.exe", workflow)
-        self.assertTrue((root / "scripts" / "auto_update_exe.ps1").is_file())
+        self.assertNotIn("'scripts/auto_update_exe.ps1'", package_script)
+        patch_items = package_script.split("$patchItems = @(", 1)[1].split(")", 1)[0]
+        self.assertIn("'Launch_Tappo_Elevated.ps1'", patch_items)
+        self.assertIn("'Cleanup_Legacy_CDP.ps1'", patch_items)
+        source_updater_path = root / "scripts" / "auto_update.ps1"
+        self.assertTrue(
+            source_updater_path.read_bytes().startswith(b"\xef\xbb\xbf"),
+            "The Windows PowerShell 5.1 updater must retain its UTF-8 BOM.",
+        )
+        source_updater = source_updater_path.read_text(encoding="utf-8-sig")
+        self.assertIn("function Get-FileSha256", source_updater)
+        self.assertNotIn("Get-FileHash", source_updater)
+        self.assertIn("$newLaunchHelper = Join-Path $stage 'Launch_Tappo_Elevated.ps1'", source_updater)
+        self.assertIn("$newCdpCleanupHelper = Join-Path $stage 'Cleanup_Legacy_CDP.ps1'", source_updater)
+        expected_sha_parameter = "[ValidatePattern('^[0-9a-fA-F]{64}" + chr(92) + "z')][string]$ExpectedSha256"
+        self.assertIn(expected_sha_parameter, source_updater)
+        self.assertIn("Assert-ArchiveSha256", source_updater)
+        self.assertIn("[System.IO.FileShare]::None", source_updater)
+        self.assertIn("$sourceUpdateLock.Dispose()", source_updater)
+        self.assertIn("$sourceUpdateLockPath = Join-Path $BackupRoot '.source-update.lock'", source_updater)
+        self.assertIn("$bootstrapDirectory = Split-Path -Parent $PSCommandPath", source_updater)
+        self.assertIn("Remove-Item -LiteralPath $bootstrapDirectory -Recurse -Force -ErrorAction SilentlyContinue", source_updater)
+        app_source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('"-ExpectedSha256"', app_source)
+        source_update_method = app_source.split("def _try_install_pending_update(", 1)[1].split("def _fail_update_installer_start(", 1)[0]
+        self.assertIn("powershell_executable(),", source_update_method)
+        self.assertNotIn('"powershell.exe"', source_update_method)
+        self.assertIn("self._update_installer_helper_path = helper_path", app_source)
+        self.assertIn("cleanup_stale_source_update_bootstraps()", app_source)
+        self.assertFalse((root / "scripts" / "auto_update_exe.ps1").exists())
         for index in range(1, 11):
             self.assertTrue((root / "assets" / "ui_bundle_parts" / f"{index:02d}.b64").is_file())
 
@@ -397,20 +429,3 @@ class UiPreferenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-    def test_automatic_update_setting_is_present_and_saved(self):
-        from pathlib import Path
-        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        self.assertIn('self.auto_install_updates_var = tk.BooleanVar(value=True)', source)
-        self.assertIn('"auto_install_updates": bool(self.auto_install_updates_var.get())', source)
-        self.assertIn('data.get("auto_install_updates", True)', source)
-        self.assertIn('page, "Автоматически устанавливать обновления"', source)
-        self.assertIn('self._try_install_pending_update()', source)
-
-    def test_release_package_includes_the_automatic_update_installer(self):
-        from pathlib import Path
-        root = Path(app.__file__).resolve().parent
-        package_script = (root / "scripts" / "package_release.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("'scripts/auto_update.ps1'", package_script)
-        self.assertIn("'tests/test_auto_update.py'", package_script)
-        self.assertTrue((root / "scripts" / "auto_update.ps1").is_file())

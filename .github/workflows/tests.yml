@@ -29,5 +29,138 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q wuwa_tappo_companion.py tappo_cdp.py update_checker.py tests
 
-      - name: Run unit tests
+      - name: Validate PowerShell syntax
+        shell: pwsh
+        run: |
+          $files = @(
+            'Launch_Tappo_Elevated.ps1',
+            'Cleanup_Legacy_CDP.ps1',
+            'scripts/auto_update.ps1',
+            'scripts/restart_companion.ps1',
+            'scripts/package_release.ps1'
+          )
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $file).Path,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error ("{0}: {1}" -f $file, $_.Message) }
+              throw "PowerShell parse failed: $file"
+            }
+          }
+
+      - name: Verify Windows PowerShell can remove its completed bootstrap folder
+        shell: pwsh
+        run: |
+          $windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          $testDirectory = Join-Path $env:TEMP ('WuwaTappoCompanion_Updater_SelfCleanup_' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $testDirectory -Force | Out-Null
+          $testScript = Join-Path $testDirectory 'cleanup.ps1'
+          @'
+          $bootstrapDirectory = Split-Path -Parent $PSCommandPath
+          Remove-Item -LiteralPath $bootstrapDirectory -Recurse -Force -ErrorAction SilentlyContinue
+          '@ | Set-Content -LiteralPath $testScript -Encoding UTF8
+          & $windowsPowerShell -NoProfile -NonInteractive -File $testScript
+          if (Test-Path -LiteralPath $testDirectory) {
+            throw 'Windows PowerShell could not remove its completed temporary bootstrap folder.'
+          }
+
+      - name: Verify source update lock is exclusive across Windows PowerShell processes
+        shell: pwsh
+        run: |
+          $windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          $testDirectory = Join-Path $env:TEMP ('WuwaTappoCompanion_SourceLock_' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $testDirectory -Force | Out-Null
+          $lockPath = Join-Path $testDirectory '.source-update.lock'
+          $resultPath = Join-Path $testDirectory 'child-result.txt'
+          $childScript = Join-Path $testDirectory 'try-lock.ps1'
+          @'
+          param([string]$LockPath, [string]$ResultPath)
+          try {
+            $handle = [System.IO.File]::Open(
+              $LockPath,
+              [System.IO.FileMode]::OpenOrCreate,
+              [System.IO.FileAccess]::ReadWrite,
+              [System.IO.FileShare]::None
+            )
+            try { Set-Content -LiteralPath $ResultPath -Value 'ACQUIRED' -Encoding ascii }
+            finally { $handle.Dispose() }
+          }
+          catch [System.IO.IOException] {
+            Set-Content -LiteralPath $ResultPath -Value 'BUSY' -Encoding ascii
+          }
+          '@ | Set-Content -LiteralPath $childScript -Encoding UTF8
+          $held = [System.IO.File]::Open(
+            $lockPath,
+            [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+          )
+          try {
+            & $windowsPowerShell -NoProfile -NonInteractive -File $childScript $lockPath $resultPath
+            if ((Get-Content -LiteralPath $resultPath -Raw).Trim() -ne 'BUSY') {
+              throw 'A second Windows PowerShell installer acquired an already-held source update lock.'
+            }
+          }
+          finally { $held.Dispose() }
+          & $windowsPowerShell -NoProfile -NonInteractive -File $childScript $lockPath $resultPath
+          if ((Get-Content -LiteralPath $resultPath -Raw).Trim() -ne 'ACQUIRED') {
+            throw 'The source update lock was not released when its owning process exited.'
+          }
+          Remove-Item -LiteralPath $testDirectory -Recurse -Force
+
+      - name: Build and verify actual source and update archives
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION.txt -Raw).Trim()
+          ./scripts/package_release.ps1 -Version $version
+          @'
+          import hashlib
+          import zipfile
+          from pathlib import Path
+          import update_checker
+
+          version = Path("VERSION.txt").read_text(encoding="utf-8-sig").strip()
+          prefix = f"WuwaTappo_Companion_v{version}"
+          source_zip = Path("dist") / f"{prefix}_Source.zip"
+          update_zip = Path("dist") / f"{prefix}_Update.zip"
+
+          update_checker._validate_update_zip(update_zip.read_bytes(), version)
+
+          with zipfile.ZipFile(source_zip) as archive:
+              source_files = set(archive.namelist())
+          required_source_files = {
+              "Launch_Tappo_Elevated.ps1",
+              "Cleanup_Legacy_CDP.ps1",
+              "scripts/auto_update.ps1",
+              "scripts/restart_companion.ps1",
+          }
+          missing = sorted(required_source_files - source_files)
+          if missing:
+              raise SystemExit("Source.zip is missing: " + ", ".join(missing))
+
+          for archive_path in (source_zip, update_zip):
+              checksum_path = Path(str(archive_path) + ".sha256")
+              fields = checksum_path.read_text(encoding="ascii").strip().split(maxsplit=1)
+              if len(fields) != 2 or fields[1].lstrip("*") != archive_path.name:
+                  raise SystemExit(f"Invalid checksum file: {checksum_path}")
+              actual = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+              if actual.lower() != fields[0].lower():
+                  raise SystemExit(f"Checksum mismatch: {archive_path.name}")
+
+          print("Actual Source.zip and Update.zip passed content and SHA-256 checks.")
+          '@ | python -
+
+      - name: Build PyInstaller one-file EXE for update smoke test
+        run: |
+          python -m pip install --upgrade pyinstaller
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name WuwaTappoCompanion --icon=icon.ico --add-data "icon.ico;." --add-data "Launch_Tappo_Elevated.ps1;." --add-data "Cleanup_Legacy_CDP.ps1;." --add-data "assets;assets" --add-data "fonts;fonts" --add-data "scripts;scripts" wuwa_tappo_companion.py
+
+      - name: Run unit tests and packaged EXE smoke test
+        env:
+          WUWA_COMPANION_TEST_EXE: dist/WuwaTappoCompanion.exe
         run: python -m unittest discover -s tests -v

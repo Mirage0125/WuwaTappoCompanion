@@ -9,6 +9,7 @@ calls game APIs or reads credentials.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import ctypes
 import shutil
@@ -34,7 +35,7 @@ from typing import Iterable, Optional
 
 import tappo_cdp
 from localization import LocalizedStringVar, translate_text
-from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
+from update_checker import (LatestRelease, check_for_update, download_update_archive_verified, download_exe_update_verified, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
 VERSION = "1.7.16"
@@ -350,51 +351,6 @@ def _powershell_single_quote(value: str | Path | int) -> str:
 
 
 
-def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> Path:
-    """Copy a PowerShell helper as ASCII so Windows PowerShell 5.1 reads it safely."""
-    script_text = Path(source_path).read_text(encoding="utf-8-sig")
-    try:
-        script_bytes = script_text.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("PowerShell helper must contain ASCII-only text") from exc
-    destination = Path(destination_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(script_bytes)
-    return destination
-
-
-def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> Path:
-    """Copy an ASCII-only PowerShell helper for Windows PowerShell 5.1."""
-    script_text = Path(source_path).read_text(encoding="utf-8-sig")
-    try:
-        script_bytes = script_text.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("PowerShell helper must contain ASCII-only text") from exc
-    destination = Path(destination_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(script_bytes)
-    return destination
-
-
-def build_exe_update_arguments(script_path: Path, values: dict[str, str | int]) -> list[str]:
-    """Build a direct -File command for the small EXE replacement helper."""
-    required = (
-        "TargetExePath", "ArchivePath", "ParentProcessId",
-        "ExpectedVersion", "BackupRoot", "LogPath", "ReadyPath",
-    )
-    missing = [name for name in required if name not in values]
-    if missing:
-        raise ValueError("Missing EXE update parameters: " + ", ".join(missing))
-    arguments = [
-        powershell_executable(), "-NoLogo", "-NoProfile", "-NonInteractive",
-        "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-        "-File", str(script_path),
-    ]
-    for name in required:
-        arguments.extend([f"-{name}", str(values[name])])
-    return arguments
-
-
 def build_powershell_encoded_arguments(
     script_path: Path,
     named_values: dict[str, str | int],
@@ -598,6 +554,661 @@ def shell_execute_elevated(
 def powershell_executable() -> str:
     root = os.environ.get("SystemRoot", r"C:\Windows")
     return str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+
+def exe_update_failed_version_path() -> Path:
+    """Return the AppData marker that prevents automatic retry loops after rollback."""
+    return settings_path().parent / "updates" / "exe_update_failed_version.txt"
+
+
+def read_exe_update_failed_version() -> str:
+    """Read the version whose automatic installation most recently rolled back."""
+    try:
+        version = exe_update_failed_version_path().read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+    return version if re.fullmatch(r"\d+(?:\.\d+){1,3}", version) else ""
+
+
+def should_block_automatic_exe_update(version: str, force_manual: bool = False) -> bool:
+    """Block only automatic retries of the exact version that previously rolled back."""
+    return not force_manual and bool(version) and read_exe_update_failed_version() == version
+
+
+def record_exe_update_failed_version(version: str) -> None:
+    """Persist a failed version atomically so the old app does not retry it forever."""
+    if not re.fullmatch(r"\d+(?:\.\d+){1,3}", str(version)):
+        return
+    path = exe_update_failed_version_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(str(version), encoding="ascii")
+        temporary.replace(path)
+    except Exception:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def clear_exe_update_failed_version() -> None:
+    """Clear the rollback marker after a later update starts successfully."""
+    for path in (exe_update_failed_version_path(), exe_update_failed_version_path().with_suffix(".tmp")):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def write_exe_update_log(log_path: Path, message: str) -> None:
+    """Append a plain UTF-8 update-helper message to the existing session log."""
+    try:
+        path = Path(log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        with path.open("a", encoding="utf-8", errors="replace") as stream:
+            stream.write(f"[{timestamp}] {message}\n")
+    except OSError:
+        pass
+
+
+def wait_for_windows_process_exit(
+    process_id: int,
+    timeout: float = 90.0,
+    on_wait_started=None,
+) -> None:
+    """Wait for the exact Companion process and signal only after its handle is secured."""
+    if not IS_WINDOWS:
+        raise OSError("EXE replacement is supported only on Windows.")
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+    wait_for_single = kernel32.WaitForSingleObject
+    wait_for_single.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait_for_single.restype = wintypes.DWORD
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    handle = open_process(0x00100000, False, int(process_id))  # SYNCHRONIZE
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: the process has already exited.
+            if on_wait_started is not None:
+                on_wait_started()
+            return
+        raise ctypes.WinError(error)
+
+    try:
+        if on_wait_started is not None:
+            on_wait_started()
+        result = wait_for_single(handle, max(1, int(timeout * 1000)))
+        if result == 0x00000000:  # WAIT_OBJECT_0
+            return
+        if result == 0x00000102:  # WAIT_TIMEOUT
+            raise TimeoutError("Companion did not close before the update timeout.")
+        raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        close_handle(handle)
+
+
+def prepare_exe_update_helper_copy(
+    helper_directory: Path,
+    source_executable: Optional[Path] = None,
+) -> Path:
+    """Copy the running app to AppData so the copy can replace the installed EXE."""
+    source = Path(source_executable or sys.executable)
+    if not source.is_file():
+        raise FileNotFoundError(f"Running Companion executable was not found: {source}")
+    directory = Path(helper_directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / (
+        f"WuwaTappoCompanion_UpdateHelper_{os.getpid()}_{uuid.uuid4().hex}.exe"
+    )
+    try:
+        # copyfile does not copy the source EXE's old timestamp. The helper is
+        # immediately visible to other Companion instances, so it must look new.
+        shutil.copyfile(source, destination)
+        if not files_match_exactly(source, destination):
+            raise OSError("Temporary Companion helper copy does not match the running executable.")
+        os.utime(destination, None)
+    except Exception:
+        try:
+            destination.unlink()
+        except OSError:
+            pass
+        raise
+    return destination
+
+def files_match_exactly(first_path: Path, second_path: Path) -> bool:
+    """Compare two files byte-for-byte without loading the complete files into memory."""
+    first = Path(first_path)
+    second = Path(second_path)
+    try:
+        if first.stat().st_size != second.stat().st_size:
+            return False
+        with first.open("rb") as first_stream, second.open("rb") as second_stream:
+            while True:
+                first_chunk = first_stream.read(1024 * 1024)
+                second_chunk = second_stream.read(1024 * 1024)
+                if first_chunk != second_chunk:
+                    return False
+                if not first_chunk:
+                    return True
+    except OSError:
+        return False
+
+
+def acquire_exe_update_lock(lock_path: Path):
+    """Acquire the shared update lock; return None if another helper owns it."""
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("a+b")
+    try:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"\0")
+            stream.flush()
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return stream
+    except OSError:
+        stream.close()
+        return None
+
+
+def release_exe_update_lock(stream) -> None:
+    """Release the update lock; the tiny lock file is deliberately left in place."""
+    try:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        stream.close()
+
+
+def cleanup_stale_source_update_bootstraps(
+    *, max_age_seconds: float = 900.0, now: Optional[float] = None
+) -> None:
+    """Remove abandoned source-update bootstrap folders after their maximum wait window."""
+    temporary_root = Path(tempfile.gettempdir())
+    cutoff = (time.time() if now is None else float(now)) - max(60.0, float(max_age_seconds))
+    try:
+        candidates = tuple(temporary_root.glob("WuwaTappoCompanion_Updater_*"))
+    except OSError:
+        return
+    for candidate in candidates:
+        try:
+            if candidate.is_dir() and candidate.stat().st_mtime < cutoff:
+                shutil.rmtree(candidate)
+        except OSError:
+            pass
+
+
+def read_verified_update_archive(path: Path, expected_sha256: str) -> bytes:
+    """Read an Update.zip only when it still matches the digest verified at download."""
+    expected = str(expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError("Published SHA-256 for Update.zip is missing or malformed.")
+    archive_path = Path(path)
+    max_archive_bytes = 64 * 1024 * 1024
+    if archive_path.stat().st_size > max_archive_bytes:
+        raise RuntimeError("Update.zip exceeds the maximum permitted size; installation cancelled.")
+    data = archive_path.read_bytes()
+    if len(data) > max_archive_bytes or hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError("Update.zip no longer matches its published SHA-256; installation cancelled.")
+    return data
+
+
+def file_matches_sha256(path: Path, expected_sha256: str) -> bool:
+    """Verify a file against a published SHA-256 without loading it into memory."""
+    expected = str(expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return False
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == expected
+
+
+def build_exe_update_helper_arguments(
+    helper_path: Path,
+    target_exe: Path,
+    archive_path: Path,
+    parent_process_id: int,
+    expected_version: str,
+    log_path: Path,
+    ready_path: Path,
+    expected_sha256: str,
+) -> list[str]:
+    """Build the command line for the temporary copy of Companion."""
+    return [
+        str(helper_path),
+        "--apply-exe-update",
+        str(target_exe),
+        str(archive_path),
+        str(int(parent_process_id)),
+        str(expected_version),
+        str(log_path),
+        str(ready_path),
+        str(expected_sha256),
+    ]
+
+
+def start_companion_executable(
+    executable_path: Path,
+    startup_marker_path: Optional[Path] = None,
+) -> subprocess.Popen:
+    """Start Companion and optionally ask it to signal completed GUI startup."""
+    executable = Path(executable_path)
+    arguments = [str(executable)]
+    if startup_marker_path is not None:
+        arguments.extend(["--exe-update-started", str(startup_marker_path)])
+    return subprocess.Popen(
+        arguments,
+        cwd=str(executable.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+    )
+
+
+def wait_for_companion_startup(
+    process: subprocess.Popen,
+    marker_path: Path,
+    timeout: float = 30.0,
+    stability_period: float = 2.0,
+) -> None:
+    """Wait for GUI startup confirmation and a short period of process stability."""
+    marker = Path(marker_path)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    while True:
+        if marker.is_file():
+            exit_code = process.poll()
+            if exit_code is not None:
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"Updated Companion exited immediately after its startup signal (exit code {exit_code})."
+                )
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+
+            stable_until = time.monotonic() + max(0.0, float(stability_period))
+            while time.monotonic() < stable_until:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    raise RuntimeError(
+                        f"Updated Companion exited during startup verification (exit code {exit_code})."
+                    )
+                time.sleep(min(0.2, max(0.0, stable_until - time.monotonic())))
+            return
+
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"Updated Companion exited before startup was confirmed (exit code {exit_code})."
+            )
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Updated Companion did not confirm startup within {max(1.0, float(timeout)):.0f} seconds."
+            )
+        time.sleep(0.2)
+
+
+def write_exe_update_startup_marker(marker_path: Path) -> None:
+    """Signal that the updated Companion has entered its Tk event loop."""
+    marker = Path(marker_path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("started", encoding="ascii")
+
+
+def remove_exe_update_helper_when_unlocked(
+    helper_path: Path,
+    attempts: int = 60,
+    retry_interval: float = 0.5,
+) -> None:
+    """Retry deleting a running helper copy after Windows releases its executable lock."""
+    helper = Path(helper_path)
+    for attempt in range(max(1, int(attempts))):
+        try:
+            helper.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(max(0.0, float(retry_interval)))
+
+
+def replace_executable_with_retry(
+    staged_path: Path,
+    target_path: Path,
+    *,
+    timeout: float = 20.0,
+    retry_interval: float = 0.25,
+) -> None:
+    """Retry an atomic EXE replacement while the PyInstaller bootloader releases its file lock."""
+    staged = Path(staged_path)
+    target = Path(target_path)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    last_error = None
+
+    while True:
+        try:
+            os.replace(staged, target)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            retryable = isinstance(exc, PermissionError) or winerror in {5, 32, 33}
+            if not retryable:
+                raise
+            last_error = exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Could not replace {target}; Windows kept the executable locked for {timeout:.1f} seconds."
+                ) from last_error
+            time.sleep(max(0.01, float(retry_interval)))
+
+
+def stop_companion_process_tree(
+    process: subprocess.Popen,
+    *,
+    timeout: float = 10.0,
+) -> bool:
+    """Stop a PyInstaller one-file bootloader and its Python child before rollback."""
+    if process.poll() is not None:
+        return True
+
+    if IS_WINDOWS and isinstance(process, subprocess.Popen):
+        tree_stopped = False
+        try:
+            system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            taskkill_executable = system_root / "System32" / "taskkill.exe"
+            if not taskkill_executable.is_file():
+                return False
+            result = subprocess.run(
+                [str(taskkill_executable), "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+                timeout=max(1.0, float(timeout)),
+            )
+            tree_stopped = result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            tree_stopped = False
+
+        try:
+            process.wait(timeout=max(1.0, float(timeout)))
+        except subprocess.TimeoutExpired:
+            pass
+        return tree_stopped and process.poll() is not None
+
+    try:
+        process.terminate()
+        process.wait(timeout=max(1.0, float(timeout)))
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        pass
+    return process.poll() is not None
+
+
+def run_exe_update_helper(
+    target_exe: Path,
+    archive_path: Path,
+    parent_process_id: int,
+    expected_version: str,
+    log_path: Path,
+    ready_path: Path,
+    expected_sha256: str,
+    *,
+    wait_for_parent=None,
+    process_starter=None,
+    startup_timeout: float = 30.0,
+) -> int:
+    """Install a verified EXE and require a real startup signal before accepting it."""
+    target = Path(target_exe)
+    archive = Path(archive_path)
+    log = Path(log_path)
+    ready = Path(ready_path)
+    startup_marker = ready.with_name(ready.name + ".started")
+    token = uuid.uuid4().hex
+    staged = target.with_name(f"{target.name}.update-{token}.tmp")
+    backup = target.with_name(f"{target.name}.backup-{token}.bak")
+    use_windows_process_wait = wait_for_parent is None
+    wait_for_parent = wait_for_parent or wait_for_windows_process_exit
+    process_starter = process_starter or start_companion_executable
+    parent_exited = False
+    replacement_started = False
+    new_process = None
+    update_lock_stream = None
+
+    try:
+        expected_hash = str(expected_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+            raise RuntimeError("Published SHA-256 for the update EXE is missing or malformed.")
+
+        update_lock_stream = acquire_exe_update_lock(ready.parent / ".exe-update.lock")
+        if update_lock_stream is None:
+            raise RuntimeError("Another EXE update is already in progress; this attempt was cancelled.")
+        if not target.is_file():
+            raise FileNotFoundError(f"Installed Companion EXE was not found: {target}")
+        if not archive.is_file():
+            raise FileNotFoundError(f"Downloaded update EXE was not found: {archive}")
+
+        shutil.copy2(archive, staged)
+        if not files_match_exactly(archive, staged):
+            raise RuntimeError("Staged update EXE does not match the verified download; installation cancelled.")
+        if not file_matches_sha256(staged, expected_hash):
+            raise RuntimeError("Staged update EXE does not match the published SHA-256; installation cancelled.")
+        with staged.open("rb") as stream:
+            if staged.stat().st_size < 1048576 or stream.read(2) != b"MZ":
+                raise RuntimeError("Downloaded file is not a valid Windows EXE.")
+
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        write_exe_update_log(log, f"EXE v{expected_version} is staged; securing process wait before Companion closes.")
+
+        if use_windows_process_wait:
+            wait_for_parent(
+                int(parent_process_id),
+                90.0,
+                on_wait_started=lambda: ready.write_text("ready", encoding="ascii"),
+            )
+        else:
+            # Injected wait functions are used by unit tests; preserve their simple contract.
+            ready.write_text("ready", encoding="ascii")
+            wait_for_parent(int(parent_process_id), 90.0)
+        parent_exited = True
+
+        # Recheck after the old Companion closes, immediately before replacement.
+        if not file_matches_sha256(staged, expected_hash):
+            raise RuntimeError("Staged update EXE no longer matches the published SHA-256; replacement cancelled.")
+
+        # Keep a byte-for-byte backup, then replace the target in one filesystem operation.
+        shutil.copy2(target, backup)
+        if not files_match_exactly(target, backup):
+            raise RuntimeError("Previous Companion backup does not match the installed EXE; replacement cancelled.")
+        # In --onefile builds, the Python child exits before its bootloader parent
+        # releases the EXE image lock. Retry the atomic rename until that happens.
+        replace_executable_with_retry(staged, target, timeout=20.0)
+        replacement_started = True
+        write_exe_update_log(log, f"Installed EXE v{expected_version}; waiting for GUI startup confirmation.")
+
+        new_process = process_starter(target, startup_marker)
+        wait_for_companion_startup(new_process, startup_marker, timeout=startup_timeout)
+
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        clear_exe_update_failed_version()
+        write_exe_update_log(
+            log,
+            f"Companion updated to v{expected_version}; GUI startup confirmed; PID={getattr(new_process, 'pid', 'unknown')}.",
+        )
+        return 0
+
+    except Exception as exc:
+        write_exe_update_log(log, f"EXE update failed: {exc}")
+
+        new_process_stopped = new_process is None
+        if new_process is not None:
+            try:
+                new_process_stopped = stop_companion_process_tree(
+                    new_process, timeout=10.0
+                )
+                if not new_process_stopped:
+                    write_exe_update_log(
+                        log,
+                        "Could not confirm termination of the updated Companion process tree.",
+                    )
+            except Exception as stop_error:
+                new_process_stopped = new_process.poll() is not None
+                if not new_process_stopped:
+                    write_exe_update_log(
+                        log,
+                        f"Could not confirm updated process-tree termination: {stop_error}",
+                    )
+
+        restored = not replacement_started
+        if replacement_started and backup.is_file():
+            if not new_process_stopped:
+                restored = False
+                write_exe_update_log(
+                    log,
+                    f"Updated process is still running; previous EXE backup retained at {backup}.",
+                )
+            else:
+                try:
+                    replace_executable_with_retry(backup, target, timeout=20.0)
+                    restored = True
+                    write_exe_update_log(log, "Previous EXE restored from backup.")
+                except OSError as restore_error:
+                    restored = False
+                    write_exe_update_log(log, f"Could not restore previous EXE; backup retained at {backup}: {restore_error}")
+
+        if parent_exited and restored:
+            try:
+                record_exe_update_failed_version(expected_version)
+                write_exe_update_log(
+                    log,
+                    f"Automatic retry of v{expected_version} is paused after rollback; use the manual restart action to retry.",
+                )
+            except Exception as marker_error:
+                write_exe_update_log(log, f"Could not save failed update version marker: {marker_error}")
+            try:
+                process_starter(target)
+                write_exe_update_log(log, "Previous Companion restarted after update failure.")
+            except Exception as restart_error:
+                write_exe_update_log(log, f"Could not restart previous Companion: {restart_error}")
+        return 1
+
+    finally:
+        for temporary_path in (staged, ready, startup_marker):
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+        if not replacement_started:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+        if update_lock_stream is not None:
+            release_exe_update_lock(update_lock_stream)
+
+
+def cleanup_exe_update_helper_and_markers(helper_path: Path) -> None:
+    """Remove a temporary helper and its handshake files after Windows releases its lock."""
+    helper = Path(helper_path)
+    remove_exe_update_helper_when_unlocked(helper)
+    if helper.exists():
+        return
+    for marker in (
+        Path(str(helper) + ".ready"),
+        Path(str(helper) + ".ready.started"),
+    ):
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+def schedule_exe_update_helper_cleanup(helper_path: Path) -> None:
+    """Start bounded background cleanup for one temporary updater and its markers."""
+    threading.Thread(
+        target=cleanup_exe_update_helper_and_markers,
+        args=(Path(helper_path),),
+        name="CompanionUpdateHelperCleanup",
+        daemon=True,
+    ).start()
+
+
+def cleanup_stale_exe_update_helpers(
+    *, max_age_seconds: float = 900.0, now: Optional[float] = None
+) -> None:
+    """Clean only old updater copies; a second live Companion may just have created one."""
+    helper_directory = settings_path().parent / "updates" / "helpers"
+    if not helper_directory.is_dir():
+        return
+    cutoff = (time.time() if now is None else float(now)) - max(60.0, float(max_age_seconds))
+    for helper_path in helper_directory.glob("WuwaTappoCompanion_UpdateHelper_*.exe"):
+        try:
+            if helper_path.is_file() and helper_path.stat().st_mtime < cutoff:
+                schedule_exe_update_helper_cleanup(helper_path)
+        except OSError:
+            pass
+
+    # A hard-killed helper can leave handshake markers behind. Never delete a marker
+    # while its matching helper executable still exists or while the marker is recent:
+    # another Companion instance may still be preparing that exact update.
+    for marker in helper_directory.glob("WuwaTappoCompanion_UpdateHelper_*.exe.ready*"):
+        helper_name = marker.name.split(".ready", 1)[0]
+        if (helper_directory / helper_name).is_file():
+            continue
+        try:
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink()
+        except OSError:
+            pass
 
 HOTKEY_ID = 0xCA71
 WM_HOTKEY = 0x0312
@@ -1774,13 +2385,16 @@ class CompanionApp:
         self.auto_install_updates_switch = None
         self._pending_update_release: Optional[LatestRelease] = None
         self._pending_update_archive: Optional[Path] = None
+        self._pending_update_archive_sha256: Optional[str] = None
         self._pending_exe_update: Optional[Path] = None
+        self._pending_exe_update_sha256: Optional[str] = None
         self._update_download_busy = False
         self._update_install_started = False
-        self._update_installer_output_path: Optional[Path] = None
         self._update_installer_process: Optional[subprocess.Popen] = None
+        self._update_installer_helper_path: Optional[Path] = None
         self._update_installer_ready_path: Optional[Path] = None
         self._update_installer_started_at: Optional[float] = None
+        self._update_installer_ready_check_scheduled = False
 
         self._load_settings()
         self.hotkey_summary_var.set(f"Клавиша {self.hotkey_display_var.get()}")
@@ -3896,7 +4510,7 @@ class CompanionApp:
         self._save_settings()
         if self.auto_install_updates_var.get():
             if getattr(sys, "frozen", False):
-                if self._pending_exe_update is not None:
+                if self._pending_exe_update is not None and self._pending_exe_update_sha256:
                     self._try_install_pending_exe_update()
                 elif self._pending_update_release is not None:
                     self._download_exe_update(self._pending_update_release)
@@ -3920,21 +4534,36 @@ class CompanionApp:
             )
 
     def _download_exe_update(self, release: LatestRelease) -> None:
-        """Download the full EXE build for frozen installations."""
+        """Download and verify the EXE build for frozen installations."""
         if self.closing or self._update_download_busy or self._update_install_started:
             return
         if not IS_WINDOWS or not release.exe_url or not release.exe_checksum_url:
             self.update_check_status_var.set("В релизе нет проверенной Windows EXE-сборки")
             write_launch_log(f"Release v{release.version} is missing the Windows EXE or SHA-256 asset")
             return
-        if self._pending_exe_update is not None and self._pending_exe_update.is_file():
-            self._try_install_pending_exe_update()
-            return
-        self._update_download_busy = True
-        self.update_check_status_var.set(f"Скачиваю полную EXE-сборку v{release.version} с GitHub…")
+
         destination = settings_path().parent / "updates" / (
             f"WuwaTappo_Companion_v{release.version}_Windows_x64.exe"
         )
+        if (
+            self._pending_exe_update is not None
+            and self._pending_exe_update_sha256 is not None
+            and re.fullmatch(r"[0-9a-f]{64}", self._pending_exe_update_sha256.lower())
+            and self._pending_exe_update.is_file()
+            and self._pending_exe_update.resolve() == destination.resolve()
+        ):
+            self._pending_update_release = release
+            self._try_install_pending_exe_update()
+            return
+
+        self._pending_exe_update = None
+        self._pending_exe_update_sha256 = None
+        self._pending_update_release = release
+
+        # A file left in AppData may be stale or modified. Always fetch it again
+        # and verify it against the release's published checksum before use.
+        self._update_download_busy = True
+        self.update_check_status_var.set(f"Скачиваю полную EXE-сборку v{release.version} с GitHub…")
         threading.Thread(
             target=self._download_exe_update_worker,
             args=(release, destination),
@@ -3944,7 +4573,7 @@ class CompanionApp:
 
     def _download_exe_update_worker(self, release: LatestRelease, destination: Path) -> None:
         try:
-            executable = download_exe_update(
+            executable, expected_sha256 = download_exe_update_verified(
                 release, destination, timeout=120.0
             )
         except Exception as exc:
@@ -3955,7 +4584,7 @@ class CompanionApp:
                 pass
             return
         try:
-            self.root.after(0, self._finish_exe_update_download, release, executable)
+            self.root.after(0, self._finish_exe_update_download, release, executable, expected_sha256)
         except (tk.TclError, RuntimeError):
             return
 
@@ -3966,12 +4595,15 @@ class CompanionApp:
         self.update_check_status_var.set(f"Не удалось скачать EXE v{release.version}: {message[:110]}")
         write_launch_log(f"Failed to download EXE v{release.version}; details are shown in the Companion UI")
 
-    def _finish_exe_update_download(self, release: LatestRelease, executable: Path) -> None:
+    def _finish_exe_update_download(
+        self, release: LatestRelease, executable: Path, expected_sha256: str
+    ) -> None:
         if self.closing:
             return
         self._update_download_busy = False
         self._pending_update_release = release
         self._pending_exe_update = executable
+        self._pending_exe_update_sha256 = expected_sha256
         self.update_check_status_var.set(
             f"Полная сборка v{release.version} скачана · подготовка перезапуска Companion"
         )
@@ -3989,6 +4621,9 @@ class CompanionApp:
             or self._pending_update_release is None
             or self._pending_exe_update is None
             or not self._pending_exe_update.is_file()
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", str(self._pending_exe_update_sha256 or "").lower()
+            )
             or not getattr(sys, "frozen", False)
         ):
             return
@@ -4004,59 +4639,74 @@ class CompanionApp:
 
         release = self._pending_update_release
         executable = self._pending_exe_update
-        target_exe = Path(sys.executable).resolve()
-        source_helper = app_resource_path("scripts/auto_update_exe.ps1")
-        if not source_helper.is_file():
-            self.update_check_status_var.set("В сборке отсутствует EXE-установщик обновлений")
-            write_launch_log(f"EXE update helper not found: {source_helper}")
+        if should_block_automatic_exe_update(release.version, force_manual=force_manual):
+            self.update_check_status_var.set(
+                f"Автоустановка v{release.version} приостановлена после отката. "
+                "Для повторной попытки используй «Перезапустить Companion»."
+            )
+            write_launch_log(
+                f"Automatic EXE installation of v{release.version} skipped after a previous rollback; manual retry remains available"
+            )
             return
-
-        bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_ExeUpdater_"))
+        target_exe = Path(sys.executable).resolve()
+        helper_directory = settings_path().parent / "updates" / "helpers"
+        helper_path = None
+        ready_path = None
+        installer_process = None
         try:
-            helper_path = bootstrap_dir / "auto_update_exe.ps1"
-            write_ascii_powershell_script(source_helper, helper_path)
-            ready_path = bootstrap_dir / "updater.ready"
-            output_path = bootstrap_dir / "powershell-output.log"
-            values = {
-                "TargetExePath": str(target_exe),
-                "ArchivePath": str(executable),
-                "ParentProcessId": os.getpid(),
-                "ExpectedVersion": release.version,
-                "BackupRoot": str(settings_path().parent / "exe-update-backups"),
-                "LogPath": str(launch_log_path()),
-                "ReadyPath": str(ready_path),
-            }
-            arguments = build_exe_update_arguments(helper_path, values)
+            helper_path = prepare_exe_update_helper_copy(helper_directory)
+            ready_path = Path(str(helper_path) + ".ready")
+            arguments = build_exe_update_helper_arguments(
+                helper_path,
+                target_exe,
+                executable,
+                os.getpid(),
+                release.version,
+                launch_log_path(),
+                ready_path,
+                self._pending_exe_update_sha256,
+            )
             self._remember_tappo_for_update_restart()
             self._save_settings()
 
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            with output_path.open("a", encoding="utf-8", errors="replace") as output_stream:
-                installer_process = subprocess.Popen(
-                    arguments,
-                    cwd=str(target_exe.parent),
-                    stdin=subprocess.DEVNULL,
-                    stdout=output_stream,
-                    stderr=subprocess.STDOUT,
-                    close_fds=True,
-                    creationflags=creation_flags,
-                )
+            installer_process = subprocess.Popen(
+                arguments,
+                cwd=str(target_exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
 
             self._update_install_started = True
             self._update_installer_process = installer_process
+            self._update_installer_helper_path = helper_path
             self._update_installer_ready_path = ready_path
-            self._update_installer_output_path = output_path
             self._update_installer_started_at = time.monotonic()
             self.update_check_status_var.set(
                 f"Подготовлено обновление EXE v{release.version} · перезапускаю Companion"
             )
             write_launch_log(
-                f"Started EXE update helper for v{release.version}; waiting for ready marker"
+                f"Started temporary Companion EXE updater for v{release.version}; waiting for ready marker"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
+            if installer_process is not None:
+                try:
+                    stop_companion_process_tree(installer_process, timeout=10.0)
+                except Exception:
+                    pass
+            if helper_path is not None:
+                schedule_exe_update_helper_cleanup(helper_path)
+            if ready_path is not None:
+                try:
+                    ready_path.unlink()
+                except OSError:
+                    pass
             self._update_install_started = False
             self._update_installer_process = None
+            self._update_installer_helper_path = None
             self._update_installer_ready_path = None
             self._update_installer_started_at = None
             self._restart_tappo_after_update_pending = False
@@ -4070,15 +4720,26 @@ class CompanionApp:
         if not IS_WINDOWS:
             self.update_check_status_var.set("Автоустановка доступна только в Windows 10/11")
             return
-        if self._pending_update_archive is not None and self._pending_update_archive.is_file():
-            if self.auto_install_updates_var.get():
-                self._try_install_pending_update()
-            return
-        self._update_download_busy = True
-        self.update_check_status_var.set(f"Скачиваю обновление v{release.version} с GitHub…")
         destination = settings_path().parent / "updates" / (
             f"WuwaTappo_Companion_v{release.version}_Update.zip"
         )
+        if (
+            self._pending_update_archive is not None
+            and self._pending_update_archive_sha256 is not None
+            and re.fullmatch(r"[0-9a-f]{64}", self._pending_update_archive_sha256.lower())
+            and self._pending_update_archive.is_file()
+            and self._pending_update_archive.resolve() == destination.resolve()
+        ):
+            self._pending_update_release = release
+            if self.auto_install_updates_var.get():
+                self._try_install_pending_update()
+            return
+
+        self._pending_update_archive = None
+        self._pending_update_archive_sha256 = None
+        self._pending_update_release = release
+        self._update_download_busy = True
+        self.update_check_status_var.set(f"Скачиваю обновление v{release.version} с GitHub…")
         threading.Thread(
             target=self._download_update_worker,
             args=(release, destination),
@@ -4088,7 +4749,7 @@ class CompanionApp:
 
     def _download_update_worker(self, release: LatestRelease, destination: Path) -> None:
         try:
-            archive = download_update_archive(
+            archive, expected_sha256 = download_update_archive_verified(
                 release, destination, timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS
             )
         except Exception as exc:
@@ -4099,7 +4760,7 @@ class CompanionApp:
                 pass
             return
         try:
-            self.root.after(0, self._finish_update_download, release, archive)
+            self.root.after(0, self._finish_update_download, release, archive, expected_sha256)
         except (tk.TclError, RuntimeError):
             return
 
@@ -4110,12 +4771,15 @@ class CompanionApp:
         self.update_check_status_var.set(f"Не удалось скачать v{release.version}: {message[:110]}")
         write_launch_log(f"Failed to download Update ZIP v{release.version}; details are shown in the Companion UI")
 
-    def _finish_update_download(self, release: LatestRelease, archive: Path) -> None:
+    def _finish_update_download(
+        self, release: LatestRelease, archive: Path, expected_sha256: str
+    ) -> None:
         if self.closing:
             return
         self._update_download_busy = False
         self._pending_update_release = release
         self._pending_update_archive = archive
+        self._pending_update_archive_sha256 = expected_sha256
         self.update_check_status_var.set(
             f"Обновление v{release.version} скачано · подготовка перезапуска Companion"
         )
@@ -4133,6 +4797,9 @@ class CompanionApp:
             or self._pending_update_release is None
             or self._pending_update_archive is None
             or not self._pending_update_archive.is_file()
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", str(self._pending_update_archive_sha256 or "").lower()
+            )
         ):
             return
         if getattr(sys, "frozen", False):
@@ -4154,8 +4821,14 @@ class CompanionApp:
         release = self._pending_update_release
         archive = self._pending_update_archive
         install_root = Path(__file__).resolve().parent
+        bootstrap_dir = None
+        helper_path = None
+        installer_process = None
         try:
-            with zipfile.ZipFile(archive, "r") as package:
+            archive_bytes = read_verified_update_archive(
+                archive, self._pending_update_archive_sha256
+            )
+            with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as package:
                 helper_bytes = package.read("scripts/auto_update.ps1")
             bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_Updater_"))
             helper_path = bootstrap_dir / "auto_update.ps1"
@@ -4164,7 +4837,7 @@ class CompanionApp:
             log_path = launch_log_path()
             ready_path = bootstrap_dir / "updater.ready"
             arguments = [
-                "powershell.exe",
+                powershell_executable(),
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -4177,6 +4850,8 @@ class CompanionApp:
                 str(install_root),
                 "-ArchivePath",
                 str(archive),
+                "-ExpectedSha256",
+                self._pending_update_archive_sha256,
                 "-ParentProcessId",
                 str(os.getpid()),
                 "-ExpectedVersion",
@@ -4208,6 +4883,7 @@ class CompanionApp:
             )
             self._update_install_started = True
             self._update_installer_process = installer_process
+            self._update_installer_helper_path = helper_path
             self._update_installer_ready_path = ready_path
             self._update_installer_started_at = time.monotonic()
             self.update_check_status_var.set(
@@ -4218,51 +4894,97 @@ class CompanionApp:
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
-            if self._update_installer_process is not None:
+            process_stopped = installer_process is None
+            if installer_process is not None:
                 try:
-                    self._update_installer_process.terminate()
+                    process_stopped = stop_companion_process_tree(installer_process, timeout=10.0)
                 except Exception:
-                    pass
+                    process_stopped = installer_process.poll() is not None
+            if bootstrap_dir is not None and process_stopped:
+                shutil.rmtree(bootstrap_dir, ignore_errors=True)
             self._update_install_started = False
             self._update_installer_process = None
+            self._update_installer_helper_path = None
             self._update_installer_ready_path = None
             self._update_installer_started_at = None
             self._pending_update_release = None
             self._pending_update_archive = None
+            self._pending_update_archive_sha256 = None
             self._restart_tappo_after_update_pending = False
             self._save_settings()
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
             write_launch_log(f"Could not start source update helper for v{release.version}: {exc}")
 
     def _fail_update_installer_start(self, message: str) -> None:
-        """Keep Companion open when the EXE helper cannot start."""
-        output_path = getattr(self, "_update_installer_output_path", None)
-        if output_path is not None:
+        """Keep Companion open and stop the complete helper process tree on failure."""
+        process = self._update_installer_process
+        helper_path = self._update_installer_helper_path
+        ready_path = self._update_installer_ready_path
+        process_stopped = process is None
+        if process is not None:
             try:
-                if output_path.is_file():
-                    output = output_path.read_text(encoding="utf-8", errors="replace").strip()
-                    if output:
-                        message += "\n\nPowerShell output:\n" + output[-3500:]
-            except OSError:
-                pass
-            self._update_installer_output_path = None
-
+                process_stopped = stop_companion_process_tree(process, timeout=10.0)
+            except Exception:
+                process_stopped = process.poll() is not None
         self._update_install_started = False
         self._update_installer_process = None
+        self._update_installer_helper_path = None
         self._update_installer_ready_path = None
         self._update_installer_started_at = None
+        self._update_installer_ready_check_scheduled = False
         self._restart_tappo_after_update_pending = False
+        if helper_path is not None and process_stopped:
+            if helper_path.suffix.casefold() == ".ps1":
+                shutil.rmtree(helper_path.parent, ignore_errors=True)
+            else:
+                schedule_exe_update_helper_cleanup(helper_path)
+        if ready_path is not None:
+            try:
+                ready_path.unlink()
+            except OSError:
+                pass
         self._save_settings()
         self.update_check_status_var.set(message)
-        write_launch_log("EXE update helper did not start; Companion was kept open")
+        write_launch_log("Update helper did not start; Companion was kept open")
         self.dialogs.showerror(
             "Не удалось запустить установщик обновления",
             message + "\n\nЖурнал: " + str(launch_log_path()),
             parent=self.root,
         )
 
+    def _confirm_update_installer_ready(
+        self,
+        process: subprocess.Popen,
+        ready_path: Path,
+    ) -> None:
+        """Recheck that the helper is alive after signalling readiness, before closing the UI."""
+        if self.closing or self._update_installer_process is not process:
+            return
+
+        self._update_installer_ready_check_scheduled = False
+        exit_code = process.poll()
+        if exit_code is not None:
+            self._fail_update_installer_start(
+                f"Установщик завершился после подготовки обновления (код {exit_code}). Companion оставлен открытым."
+            )
+            return
+        if not Path(ready_path).is_file():
+            self._fail_update_installer_start(
+                "Установщик потерял маркер готовности до закрытия Companion. Companion оставлен открытым."
+            )
+            return
+
+        write_launch_log(
+            "Update installer stayed alive after the ready handshake; closing Companion for file replacement"
+        )
+        self._update_installer_process = None
+        self._update_installer_helper_path = None
+        self._update_installer_ready_path = None
+        self._update_installer_started_at = None
+        self.root.after(250, self.close)
+
     def _poll_update_installer_start(self) -> None:
-        """Close Companion only after the simple PowerShell helper is ready."""
+        """Close Companion only after the update helper has staged the download."""
         if self.closing:
             return
         process = self._update_installer_process
@@ -4279,21 +5001,19 @@ class CompanionApp:
             return
 
         if ready_path.is_file():
-            write_launch_log("EXE update helper is ready; closing Companion for file replacement")
-            self._update_installer_process = None
-            self._update_installer_ready_path = None
-            self._update_installer_started_at = None
-            self.root.after(250, self.close)
+            if not self._update_installer_ready_check_scheduled:
+                self._update_installer_ready_check_scheduled = True
+                self.root.after(
+                    500,
+                    self._confirm_update_installer_ready,
+                    process,
+                    ready_path,
+                )
             return
 
-        if time.monotonic() - started_at >= 15.0:
-            try:
-                process.terminate()
-                process.wait(timeout=2.0)
-            except Exception:
-                pass
+        if time.monotonic() - started_at >= 30.0:
             self._fail_update_installer_start(
-                "Установщик не подготовился за 15 секунд. Companion оставлен открытым, EXE не заменён."
+                "Установщик не подготовился за 30 секунд. Companion оставлен открытым, EXE не заменён."
             )
             return
 
@@ -6012,11 +6732,37 @@ class CompanionApp:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["--apply-exe-update"]:
+        if len(sys.argv) != 9:
+            raise SystemExit(2)
+        result = run_exe_update_helper(
+            Path(sys.argv[2]),
+            Path(sys.argv[3]),
+            int(sys.argv[4]),
+            sys.argv[5],
+            Path(sys.argv[6]),
+            Path(sys.argv[7]),
+            sys.argv[8],
+        )
+        raise SystemExit(result)
+
+    cleanup_stale_exe_update_helpers()
+    cleanup_stale_source_update_bootstraps()
     if "--autostart-launch" in sys.argv[1:]:
         write_autostart_log(f"COMPANION STARTED; PID={os.getpid()}; VERSION={VERSION}")
+    startup_marker_path = None
+    try:
+        marker_index = sys.argv.index("--exe-update-started")
+        if marker_index + 1 < len(sys.argv):
+            startup_marker_path = Path(sys.argv[marker_index + 1])
+    except ValueError:
+        pass
     root = tk.Tk()
     configure_app_window_icon(root)
     CompanionApp(root)
+    if startup_marker_path is not None:
+        # Tk executes this callback only after mainloop starts; a live process alone is not enough.
+        root.after(250, write_exe_update_startup_marker, startup_marker_path)
     root.mainloop()
 
 

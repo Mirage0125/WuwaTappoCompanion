@@ -6,6 +6,7 @@ import io
 import json
 import re
 import zipfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
@@ -279,8 +280,9 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             "tappo_cdp.py",
             "localization.py",
             "update_checker.py",
+            "Launch_Tappo_Elevated.ps1",
+            "Cleanup_Legacy_CDP.ps1",
             "scripts/auto_update.ps1",
-            "scripts/auto_update_exe.ps1",
             "scripts/restart_companion.ps1",
             "assets/ui_bundle_parts/01.b64",
             "assets/ui_bundle_parts/02.b64",
@@ -306,14 +308,31 @@ def _validate_update_zip(data: bytes, expected_version: str) -> None:
             )
 
 
-def download_update_archive(
+def _write_download_atomically(target: Path, data: bytes) -> Path:
+    """Replace a downloaded file atomically and remove partial temporary files on failure."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.download")
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(target)
+    except Exception:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def download_update_archive_verified(
     release: LatestRelease,
     destination: str | Path,
     *,
     timeout: float = 60.0,
     opener: Optional[Callable] = None,
-) -> Path:
-    """Download Update.zip, verify its published SHA-256 and validate its contents."""
+) -> tuple[Path, str]:
+    """Download Update.zip, verify its published SHA-256 and return that digest."""
     expected_name = f"WuwaTappo_Companion_v{release.version}_Update.zip"
     expected_checksum = expected_name + ".sha256"
     if (
@@ -351,21 +370,32 @@ def download_update_archive(
 
     _validate_update_zip(archive_bytes, release.version)
     target = Path(destination).expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".download")
-    temporary.write_bytes(archive_bytes)
-    temporary.replace(target)
-    return target
+    downloaded_path = _write_download_atomically(target, archive_bytes)
+    return downloaded_path, actual_hash.lower()
 
 
-def download_exe_update(
+def download_update_archive(
+    release: LatestRelease,
+    destination: str | Path,
+    *,
+    timeout: float = 60.0,
+    opener: Optional[Callable] = None,
+) -> Path:
+    """Compatibility wrapper returning only the downloaded archive path."""
+    downloaded_path, _expected_sha256 = download_update_archive_verified(
+        release, destination, timeout=timeout, opener=opener
+    )
+    return downloaded_path
+
+
+def download_exe_update_verified(
     release: LatestRelease,
     destination: str | Path,
     *,
     timeout: float = 120.0,
     opener: Optional[Callable] = None,
-) -> Path:
-    """Download a complete Windows EXE release and verify its published SHA-256."""
+) -> tuple[Path, str]:
+    """Download a complete Windows EXE release and return its verified SHA-256."""
     expected_name = f"WuwaTappo_Companion_v{release.version}_Windows_x64.exe"
     expected_checksum = expected_name + ".sha256"
     if (
@@ -404,8 +434,19 @@ def download_exe_update(
         raise RuntimeError("Загруженный файл не похож на корректную Windows EXE-сборку")
 
     target = Path(destination).expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".download")
-    temporary.write_bytes(exe_bytes)
-    temporary.replace(target)
-    return target
+    downloaded_path = _write_download_atomically(target, exe_bytes)
+    return downloaded_path, actual_hash.lower()
+
+
+def download_exe_update(
+    release: LatestRelease,
+    destination: str | Path,
+    *,
+    timeout: float = 120.0,
+    opener: Optional[Callable] = None,
+) -> Path:
+    """Compatibility wrapper returning only the downloaded executable path."""
+    downloaded_path, _expected_sha256 = download_exe_update_verified(
+        release, destination, timeout=timeout, opener=opener
+    )
+    return downloaded_path
