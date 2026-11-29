@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 
 import update_checker as updater
+import wuwa_tappo_companion as app
 
 
 class FakeResponse:
@@ -271,6 +272,34 @@ class AutomaticUpdateTests(unittest.TestCase):
 
 
 
+    def test_exe_update_bootstrap_is_encoded_and_writes_trace_before_helper(self):
+        values = {
+            "TargetExePath": r"C:\Users\Test\Downloads\Companion.exe",
+            "ArchivePath": r"C:\Users\Test\AppData\updates\new.exe",
+            "ParentProcessId": 4321,
+            "ExpectedVersion": "1.7.13",
+            "BackupRoot": r"C:\Users\O'Brien\AppData\backups",
+            "LogPath": r"C:\Users\Test\AppData\logs\launch.log",
+            "ReadyPath": r"C:\Users\Test\Temp\updater.ready",
+            "StatusPath": r"C:\Users\Test\Temp\updater-status.json",
+        }
+        args = app.build_exe_update_bootstrap_arguments(
+            Path(r"C:\Users\Test\Temp\auto_update_exe.ps1"),
+            values,
+            Path(r"C:\Users\Test\Temp\powershell-output.log"),
+            Path(values["StatusPath"]),
+        )
+        self.assertTrue(args[0].lower().endswith("powershell.exe"))
+        self.assertIn("-EncodedCommand", args)
+        self.assertNotIn("-File", args)
+        encoded = args[args.index("-EncodedCommand") + 1]
+        import base64
+        bootstrap = base64.b64decode(encoded).decode("utf-16-le")
+        self.assertLess(bootstrap.index("POWERSHELL BOOTSTRAP STARTED"), bootstrap.index("& $helperPath @helperArguments"))
+        self.assertIn("Write-BootstrapStatus 'bootstrap-started' 'bootstrap'", bootstrap)
+        self.assertIn("Write-BootstrapStatus 'error' 'bootstrap' $detail", bootstrap)
+        self.assertIn("'O''Brien'", bootstrap)
+
     def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update.ps1").read_text(encoding="utf-8-sig")
@@ -285,6 +314,9 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("Предыдущий EXE восстановлен из резервной копии", source)
         self.assertIn("Запущена текущая версия Companion после ошибки", source)
         self.assertIn('Write-UpdateLog "EXE updater script started;', source)
+        self.assertIn("Write-UpdateStatus 'helper-started' 'script-start'", source)
+        self.assertIn("Write-UpdateStatus 'ready' 'preflight'", source)
+        self.assertIn("Write-UpdateStatus 'error' 'update' $message", source)
 
         app_source = (root / "wuwa_tappo_companion.py").read_text(encoding="utf-8-sig")
         self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
