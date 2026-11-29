@@ -3810,7 +3810,7 @@ class CompanionApp:
         if self.manual_update_button is not None:
             self.manual_update_button.configure(state="normal", text="Проверить обновления")
         self.update_check_status_var.set(message)
-        write_launch_log(f"Manual GitHub update check failed: {message}")
+        write_launch_log("Manual GitHub update check failed; details are shown in the Companion UI")
 
     def _finish_manual_update_success(self, latest: LatestRelease) -> None:
         if self.closing:
@@ -3853,7 +3853,7 @@ class CompanionApp:
         except Exception as exc:
             # Update checking is best-effort. Offline mode, rate limits, DNS,
             # and GitHub downtime must not prevent normal Companion startup.
-            write_launch_log(f"GitHub automatic update check failed: {exc}")
+            write_launch_log(f"GitHub automatic update check failed: {type(exc).__name__}")
             return
         if release is None:
             write_launch_log(f"GitHub automatic update check: v{VERSION} is up to date")
@@ -3964,7 +3964,7 @@ class CompanionApp:
             return
         self._update_download_busy = False
         self.update_check_status_var.set(f"Не удалось скачать EXE v{release.version}: {message[:110]}")
-        write_launch_log(f"Failed to download EXE v{release.version}: {message}")
+        write_launch_log(f"Failed to download EXE v{release.version}; details are shown in the Companion UI")
 
     def _finish_exe_update_download(self, release: LatestRelease, executable: Path) -> None:
         if self.closing:
@@ -4108,7 +4108,7 @@ class CompanionApp:
             return
         self._update_download_busy = False
         self.update_check_status_var.set(f"Не удалось скачать v{release.version}: {message[:110]}")
-        write_launch_log(f"Failed to download Update ZIP v{release.version}: {message}")
+        write_launch_log(f"Failed to download Update ZIP v{release.version}; details are shown in the Companion UI")
 
     def _finish_update_download(self, release: LatestRelease, archive: Path) -> None:
         if self.closing:
@@ -4120,7 +4120,7 @@ class CompanionApp:
             f"Обновление v{release.version} скачано · подготовка перезапуска Companion"
         )
         write_launch_log(
-            f"Update.zip v{release.version} скачан и проверен SHA-256: {archive}"
+            f"Downloaded and SHA-256-verified Update ZIP v{release.version}: {archive}"
         )
         self._try_install_pending_update()
 
@@ -4214,8 +4214,7 @@ class CompanionApp:
                 f"Подтверждаю запуск установщика v{release.version} · Companion пока не закрывается"
             )
             write_launch_log(
-                f"Запущен отдельный PowerShell-установщик v{release.version}; "
-                f"ожидаю подтверждения старта; журнал установщика будет записан сюда: {log_path}"
+                f"Started source update helper for v{release.version}; log={log_path}"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4305,7 +4304,7 @@ class CompanionApp:
         if self.closing:
             return
         write_launch_log(
-            f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
+            f"New Companion release found: v{release.version} (installed v{VERSION})"
         )
         accepted = self.dialogs.askyesno(
             "Доступно обновление Wuwa Tappo Companion",
