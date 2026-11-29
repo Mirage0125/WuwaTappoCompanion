@@ -1426,9 +1426,9 @@ class TappoProcessWatcher:
                 kernel32.CloseHandle(handle)
                 self._handles.pop(pid, None)
                 self._fallback_pids.add(pid)
-        if self._fallback_pids:
-            return is_tappo_running()
-        return False
+        # When Windows refuses a synchronization handle, trust the last PID snapshot
+        # until the next scheduled refresh instead of rescanning on every click.
+        return bool(self._fallback_pids)
 
     def close(self) -> None:
         if IS_WINDOWS:
@@ -1959,6 +1959,8 @@ class CompanionApp:
 
         self.snapshot: Optional[ClickSnapshot] = None
         self.click_file_cache = ClickFileCache()
+        self._tappo_process_watcher = TappoProcessWatcher()
+        self._last_process_snapshot_at = 0.0
         self.last_monitor_check = 0.0
         self.tappo_running = False
         self.hotkey_thread: Optional[threading.Thread] = None
@@ -5269,8 +5271,13 @@ class CompanionApp:
         if self.closing:
             return
         now = time.monotonic()
-        # Process and click-file checks are deliberately independent.
-        process_running = is_tappo_running()
+        # Full process enumeration is rate-limited; cached handles detect exits
+        # between snapshots without repeatedly walking the system process list.
+        if now - self._last_process_snapshot_at >= 1.0:
+            process_running = self._tappo_process_watcher.refresh()
+            self._last_process_snapshot_at = now
+        else:
+            process_running = self._tappo_process_watcher.is_running()
         self.tappo_running = process_running
         if process_running:
             if (not self.tappo_started_by_companion and self.launch_cdp_port is None
@@ -6308,6 +6315,7 @@ class CompanionApp:
         self.closing = True
         self.stop_event.set()
         self.cdp_stop.set()
+        self._tappo_process_watcher.close()
         if self.hotkey_thread_id is not None and IS_WINDOWS:
             user32.PostThreadMessageW(self.hotkey_thread_id, WM_QUIT, 0, 0)
             self.hotkey_thread_id = None
