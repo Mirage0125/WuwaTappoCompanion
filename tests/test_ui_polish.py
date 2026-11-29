@@ -37,6 +37,17 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('detail_fill = p["accent"] if selected_mode else p["panel_alt"]', source)
         self.assertIn('detail_fill = self.palette["accent"] if selected else self.palette["panel_alt"]', source)
 
+    def test_inactive_and_disabled_buttons_use_the_light_outline(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('outline = self._disabled_outline if self._state == "disabled" else self._outline', source)
+        self.assertIn('disabledoutline=p["outline"]', source)
+        self.assertIn('outline=p["outline"], radius=12', source)
+        self.assertNotIn(
+            'bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],\n                  outline=p["selection_outline"]',
+            source,
+        )
+
     def test_navigation_uses_rounded_buttons_instead_of_square_tk_buttons(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
