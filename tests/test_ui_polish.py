@@ -32,7 +32,8 @@ class UiPolishTests(unittest.TestCase):
     def test_mode_detail_uses_readable_selected_foreground_and_dark_outline(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        self.assertIn('outline=selection_outline if selected else p["outline"]', source)
+        self.assertIn('outline=selection_outline if selected_mode else p["outline"]', source)
+        self.assertIn('outline=selection_outline if selected else self.palette["outline"]', source)
         self.assertIn('child.configure(fg=self.palette["text"] if selected else original_fg)', source)
         self.assertIn('detail_fill = self.palette["panel"] if selected else self.palette["panel_alt"]', source)
 
