@@ -12,11 +12,15 @@ $backupPath = $null
 $replacementStarted = $false
 
 function Write-UpdateLog([string]$Message) {
-    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    try {
+        $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    } catch { }
 }
 
 try {
+    if (-not (Test-Path -LiteralPath $TargetExePath -PathType Leaf)) { throw 'Installed Companion EXE was not found.' }
+    if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { throw 'Downloaded update EXE was not found.' }
     [System.IO.File]::WriteAllText($ReadyPath, 'ready', [System.Text.Encoding]::ASCII)
     while (Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue) {
         Start-Sleep -Milliseconds 250
