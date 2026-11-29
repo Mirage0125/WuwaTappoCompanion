@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.7"
+VERSION = "1.7.8"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -879,19 +879,149 @@ def write_launch_log(message: str) -> None:
 
 AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "Wuwa Tappo Companion"
+AUTOSTART_LAUNCHER_FILENAME = "autostart_launcher.vbs"
+AUTOSTART_LOG_FILENAME = "autostart.log"
 
-def build_autostart_command() -> str:
-    """Build a per-user Windows startup command for this exact installation."""
+
+def autostart_launcher_path() -> Path:
+    """Return the per-user launcher path, outside the replaceable install folder."""
+    return settings_path().with_name(AUTOSTART_LAUNCHER_FILENAME)
+
+
+def autostart_log_path() -> Path:
+    """Return the persistent diagnostic log for Windows startup attempts."""
+    return settings_path().with_name(AUTOSTART_LOG_FILENAME)
+
+
+def _vbs_string_literal(value: str | Path) -> str:
+    """Quote a value as a VBScript string literal."""
+    return '"' + str(value).replace('"', '""') + '"'
+
+
+def build_autostart_launcher_script() -> str:
+    """Build a hidden launcher that sets the working folder and records each attempt."""
+    if not IS_WINDOWS:
+        raise OSError("Автозапуск Windows доступен только в Windows.")
+
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        app_path = Path(sys.executable).resolve()
+        working_directory = app_path.parent
+        if not app_path.is_file():
+            raise FileNotFoundError(f"Не найден EXE Companion: {app_path}")
+        launch_mode = "frozen"
+        start_script = None
+        wscript = None
+    else:
+        app_path = Path(__file__).resolve()
+        working_directory = app_path.parent
+        start_script = app_path.with_name("Start.vbs")
+        system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        wscript = system_root / "System32" / "wscript.exe"
+        if not app_path.is_file():
+            raise FileNotFoundError(f"Не найден файл Companion: {app_path}")
+        if not start_script.is_file():
+            raise FileNotFoundError(f"Не найден Start.vbs рядом с приложением: {start_script}")
+        launch_mode = "source"
+
+    lines = [
+        "Option Explicit",
+        "Dim shell, fso, appPath, workingDirectory, logPath, command, result",
+        "Set shell = CreateObject(\"WScript.Shell\")",
+        "Set fso = CreateObject(\"Scripting.FileSystemObject\")",
+        f"appPath = {_vbs_string_literal(app_path)}",
+        f"workingDirectory = {_vbs_string_literal(working_directory)}",
+        f"logPath = {_vbs_string_literal(autostart_log_path())}",
+        "",
+        "Sub WriteLog(message)",
+        "    On Error Resume Next",
+        "    Dim stream",
+        "    Set stream = fso.OpenTextFile(logPath, 8, True, -1)",
+        "    stream.WriteLine Now & \" | \" & message",
+        "    stream.Close",
+        "    On Error GoTo 0",
+        "End Sub",
+        "",
+        "If Not fso.FileExists(appPath) Then",
+        "    WriteLog \"ERROR: application file is missing: \" & appPath",
+        "    WScript.Quit 2",
+        "End If",
+        "",
+        "On Error Resume Next",
+        "shell.CurrentDirectory = workingDirectory",
+        "If Err.Number <> 0 Then",
+        "    WriteLog \"ERROR setting working directory: \" & Err.Description",
+        "    Err.Clear",
+        "End If",
+        "On Error GoTo 0",
+        "",
+    ]
+    if launch_mode == "frozen":
+        lines.extend([
+            'command = Chr(34) & appPath & Chr(34) & " --autostart-launch"',
+        ])
+    else:
+        lines.extend([
+            f"command = {_vbs_string_literal(wscript)} & \" //B //NoLogo \" & Chr(34) & {_vbs_string_literal(start_script)} & Chr(34) & \" --autostart-launch\"",
+        ])
+    lines.extend([
+        "On Error Resume Next",
+        "result = shell.Run(command, 0, False)",
+        "If Err.Number <> 0 Then",
+        "    WriteLog \"ERROR dispatching Companion: \" & Err.Description",
+        "    Err.Clear",
+        "    WScript.Quit 3",
+        "End If",
+        "On Error GoTo 0",
+        'WriteLog "LAUNCH DISPATCHED (" & "' + launch_mode + '" + "): " & appPath',
+        "",
+    ])
+    return "\r\n".join(lines)
+
+
+def write_autostart_launcher() -> Path:
+    """Write and verify the hidden launcher in the user's LocalAppData folder."""
+    path = autostart_launcher_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(build_autostart_launcher_script(), encoding="utf-8")
+    temporary.replace(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise OSError("Не удалось создать сценарий автозапуска Companion.")
+    return path
+
+
+def write_autostart_log(message: str) -> None:
+    """Append a best-effort diagnostic entry for a Companion autostart session."""
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        with autostart_log_path().open("a", encoding="utf-8") as stream:
+            stream.write(f"[{stamp}] {message}\n")
+    except OSError:
+        pass
+
+
+def build_legacy_autostart_command() -> str:
+    """Return the direct command used by releases before the VBS bootstrap."""
     if not IS_WINDOWS:
         raise OSError("Автозапуск Windows доступен только в Windows.")
     if getattr(sys, "frozen", False):
         return subprocess.list2cmdline([str(Path(sys.executable).resolve())])
     script = Path(__file__).resolve().with_name("Start.vbs")
-    if not script.is_file():
-        raise FileNotFoundError("Не найден Start.vbs рядом с приложением.")
     system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     wscript = system_root / "System32" / "wscript.exe"
     return subprocess.list2cmdline([str(wscript), "//B", "//NoLogo", str(script)])
+
+
+def build_autostart_command() -> str:
+    """Build the per-user command that dispatches the persistent hidden launcher."""
+    if not IS_WINDOWS:
+        raise OSError("Автозапуск Windows доступен только в Windows.")
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    wscript = system_root / "System32" / "wscript.exe"
+    launcher = autostart_launcher_path()
+    return subprocess.list2cmdline([str(wscript), "//B", "//NoLogo", str(launcher)])
+
 
 def read_autostart_command() -> Optional[str]:
     if not IS_WINDOWS:
@@ -907,6 +1037,7 @@ def read_autostart_command() -> Optional[str]:
     except FileNotFoundError:
         return None
 
+
 def set_autostart_enabled(enabled: bool, expected_command: Optional[str] = None) -> Optional[str]:
     """Enable/disable only this app's HKCU Run value; never overwrite foreign entries."""
     if not IS_WINDOWS:
@@ -914,13 +1045,14 @@ def set_autostart_enabled(enabled: bool, expected_command: Optional[str] = None)
     import winreg
     access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE | getattr(winreg, "KEY_WOW64_64KEY", 0)
     if enabled:
+        launcher = write_autostart_launcher()
         command = build_autostart_command()
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, access) as key:
             try:
                 current, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
             except FileNotFoundError:
                 current = None
-            if current is not None and current != command:
+            if current is not None and current not in {command, expected_command}:
                 raise RuntimeError(
                     "В автозапуске уже есть другая запись WuwaTappoCompanion. "
                     "Она не изменена; проверь её в Диспетчере задач."
@@ -947,6 +1079,10 @@ def set_autostart_enabled(enabled: bool, expected_command: Optional[str] = None)
             try:
                 winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
             except FileNotFoundError:
+                try:
+                    autostart_launcher_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return None
             raise RuntimeError("Windows не подтвердила удаление записи автозапуска.")
     except FileNotFoundError:
@@ -4345,9 +4481,19 @@ class CompanionApp:
         if IS_WINDOWS:
             try:
                 registered = read_autostart_command()
-                if registered:
-                    current_command = build_autostart_command()
-                    self.autostart_var.set(registered in {current_command, self.autostart_command})
+                current_command = build_autostart_command()
+                if registered == current_command:
+                    # Repair a missing/corrupted local bootstrap without changing
+                    # the user's per-user startup registration.
+                    write_autostart_launcher()
+                    self.autostart_var.set(True)
+                elif registered and self.autostart_command and registered == self.autostart_command:
+                    # Migrate only the exact command previously saved by Companion.
+                    self.autostart_command = set_autostart_enabled(
+                        True, expected_command=registered
+                    )
+                    self._save_settings()
+                    self.autostart_var.set(True)
                 else:
                     self.autostart_var.set(False)
             except (OSError, RuntimeError):
@@ -5593,6 +5739,8 @@ class CompanionApp:
 
 
 def main() -> None:
+    if "--autostart-launch" in sys.argv[1:]:
+        write_autostart_log(f"COMPANION STARTED; PID={os.getpid()}; VERSION={VERSION}")
     root = tk.Tk()
     configure_app_window_icon(root)
     CompanionApp(root)
