@@ -973,7 +973,7 @@ def build_autostart_launcher_script() -> str:
         "    WScript.Quit 3",
         "End If",
         "On Error GoTo 0",
-        'WriteLog "LAUNCH DISPATCHED (" & "' + launch_mode + '" + "): " & appPath',
+        f'WriteLog "LAUNCH DISPATCHED ({launch_mode}): " & appPath',
         "",
     ])
     return "\r\n".join(lines)
