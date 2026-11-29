@@ -20,6 +20,7 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('log_scroll = ttk.Scrollbar(', source)
         self.assertIn('self.interval_entry = ttk.Entry(', source)
         self.assertNotIn('ttk.Spinbox(', source)
+        self.assertNotIn('interval_spin', source)
         self.assertNotIn('content_scrollbar = tk.Scrollbar(', source)
         self.assertNotIn('log_scroll = tk.Scrollbar(', source)
         self.assertIn('disabledbackground=p["panel_alt"]', source)
@@ -42,7 +43,7 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('track_outline = p["selection_outline"]', source)
         self.assertIn('highlightbackground=self.palette["selection_outline"]', source)
 
-
+    def test_target_status_is_wrapped_inside_its_own_frame(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
         self.assertIn('self.target_display_label = self._smart_label(', source)
