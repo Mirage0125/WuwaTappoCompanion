@@ -5593,7 +5593,10 @@ class CompanionApp:
             write_launch_log("Tappo был открыт до обновления, но уже закрылся; запускаю заново")
             self.launch_tappo()
 
-        if self.launch_pending:
+        # launch_tappo() completes the elevated-helper handshake synchronously
+        # and clears launch_pending before returning. A non-None CDP port is the
+        # durable signal that the helper accepted this launch request.
+        if self.launch_cdp_port is not None:
             self._restart_tappo_after_update_pending = False
             self._save_settings()
         else:

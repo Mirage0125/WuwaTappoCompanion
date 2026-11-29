@@ -2275,5 +2275,79 @@ finally {
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_text(encoding="utf-8"), old_entry)
 
+
+
+    def test_resume_tappo_after_update_clears_pending_flag_when_helper_accepts_launch(self):
+        class FakeVar:
+            def __init__(self, value=None):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        companion = SimpleNamespace(
+            closing=False,
+            _restart_tappo_after_update_pending=True,
+            auto_farm_on_start_var=FakeVar(False),
+            auto_farm_start_pending=False,
+            cdp_status_var=FakeVar(),
+            launch_pending=False,
+            launch_cdp_port=None,
+            launch_tappo=Mock(),
+            _save_settings=Mock(),
+        )
+
+        def accept_launch(**_kwargs):
+            # This is the successful return state of _launch_tappo_impl:
+            # launch_pending is already false, while the CDP port is assigned.
+            companion.launch_pending = False
+            companion.launch_cdp_port = 32145
+
+        companion.launch_tappo.side_effect = accept_launch
+        with (
+            patch.object(app, "get_tappo_process_ids", return_value=[1234]),
+            patch.object(app, "is_tappo_running", return_value=True),
+            patch.object(app, "write_launch_log"),
+        ):
+            app.CompanionApp._resume_tappo_after_update(companion)
+
+        companion.launch_tappo.assert_called_once_with(close_existing_process_ids=[1234])
+        self.assertIsNotNone(companion.launch_cdp_port)
+        self.assertFalse(companion._restart_tappo_after_update_pending)
+        companion._save_settings.assert_called_once_with()
+
+    def test_resume_tappo_after_update_keeps_pending_flag_when_helper_did_not_accept_launch(self):
+        class FakeVar:
+            def __init__(self, value=None):
+                self.value = value
+            def get(self):
+                return self.value
+            def set(self, value):
+                self.value = value
+
+        companion = SimpleNamespace(
+            closing=False,
+            _restart_tappo_after_update_pending=True,
+            auto_farm_on_start_var=FakeVar(False),
+            auto_farm_start_pending=False,
+            cdp_status_var=FakeVar(),
+            launch_pending=False,
+            launch_cdp_port=None,
+            launch_tappo=Mock(),
+            _save_settings=Mock(),
+        )
+        with (
+            patch.object(app, "get_tappo_process_ids", return_value=[]),
+            patch.object(app, "is_tappo_running", return_value=False),
+            patch.object(app, "write_launch_log"),
+        ):
+            app.CompanionApp._resume_tappo_after_update(companion)
+
+        companion.launch_tappo.assert_called_once_with()
+        self.assertIsNone(companion.launch_cdp_port)
+        self.assertTrue(companion._restart_tappo_after_update_pending)
+        companion._save_settings.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
