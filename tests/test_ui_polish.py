@@ -1,0 +1,82 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import wuwa_tappo_companion as app
+
+
+class UiPolishTests(unittest.TestCase):
+    def test_selected_accent_items_use_dark_outline_colour(self):
+        palette = app.CompanionApp.THEMES["Основная белая тема"]
+        self.assertEqual(palette["accent"], "#FED291")
+        self.assertEqual(palette["selection_outline"], "#8E5E43")
+
+    def test_interval_and_scrollbars_use_explicit_companion_ttk_styles(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('style.configure(\n            "Companion.Vertical.TScrollbar"', source)
+        self.assertIn('style.configure(\n            "Companion.TSpinbox"', source)
+        self.assertIn('content_scrollbar = ttk.Scrollbar(', source)
+        self.assertIn('log_scroll = ttk.Scrollbar(', source)
+        self.assertIn('self.interval_spin = ttk.Spinbox(', source)
+        self.assertNotIn('content_scrollbar = tk.Scrollbar(', source)
+        self.assertNotIn('log_scroll = tk.Scrollbar(', source)
+
+    def test_target_status_is_wrapped_inside_its_own_frame(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.target_display_label = self._smart_label(', source)
+        self.assertIn('wraplength=max(120, event.width - int(24 * scale))', source)
+        self.assertNotIn('target_entry = tk.Entry(', source)
+
+    def test_mode_detail_uses_readable_selected_foreground_and_dark_outline(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('outline=selection_outline if selected else p["outline"]', source)
+        self.assertIn('child.configure(fg=self.palette["text"] if selected else original_fg)', source)
+        self.assertIn('detail_fill = self.palette["panel"] if selected else self.palette["panel_alt"]', source)
+
+    def test_smart_labels_offer_ctrl_c_and_context_menu_copy(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('label.bind("<Control-c>"', source)
+        self.assertIn('label.bind("<Button-3>"', source)
+        self.assertIn('self.root.bind_all("<Control-c>", self._copy_focused_text, add="+")', source)
+        self.assertIn('label._companion_text_getter', source)
+
+    def test_copy_label_uses_live_textvariable_value(self):
+        class FakeApp:
+            def __init__(self):
+                self.root = SimpleNamespace(
+                    clipboard_clear=Mock(),
+                    clipboard_append=Mock(),
+                    update_idletasks=Mock(),
+                )
+                self.dialogs = SimpleNamespace(showerror=Mock())
+
+            def _copy_content_to_clipboard(self, content, *, error_title="Не удалось скопировать текст"):
+                return app.CompanionApp._copy_content_to_clipboard(
+                    self, content, error_title=error_title
+                )
+
+        class FakeVariable:
+            def get(self):
+                return "Точка и интервал не используются · курсор свободен"
+
+        variable = FakeVariable()
+        label = SimpleNamespace(
+            _companion_text_getter=lambda: variable.get(),
+            cget=lambda _key: "",
+        )
+        fake = FakeApp()
+        result = app.CompanionApp._copy_label_widget(fake, label)
+        self.assertEqual(result, "break")
+        fake.root.clipboard_clear.assert_called_once_with()
+        fake.root.clipboard_append.assert_called_once_with(
+            "Точка и интервал не используются · курсор свободен"
+        )
+        fake.root.update_idletasks.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()
