@@ -47,6 +47,7 @@ class _FakeCDPHandler(socketserver.BaseRequestHandler):
         stream.sendall(("HTTP/1.1 101 Switching Protocols\r\n"
                         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                         f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        self.server.websocket_handshakes += 1
 
         while True:
             try:
@@ -66,6 +67,7 @@ class _FakeCDPHandler(socketserver.BaseRequestHandler):
                 request = json.loads(payload.decode("utf-8"))
                 method = request.get("method")
                 params = request.get("params", {})
+                self.server.commands.append((method, params))
                 expr = params.get("expression", "")
                 if method == "Input.dispatchMouseEvent":
                     self.server.events.append((params.get("type"), params.get("x"), params.get("y")))
@@ -117,6 +119,8 @@ class _FakeCDPServer(socketserver.ThreadingTCPServer):
 
     def __init__(self, *args, **kwargs):
         self.events = []
+        self.commands = []
+        self.websocket_handshakes = 0
         super().__init__(*args, **kwargs)
 
 
@@ -501,6 +505,63 @@ class TappoCDPTests(unittest.TestCase):
             self.assertEqual(state["balance"], 1234)
             self.assertEqual(state["current_clicks"], 2400)
             self.assertEqual(state["upper_chest"]["state"], "ready")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+
+
+    def test_tappo_session_reuses_websocket_for_repeated_state_reads(self):
+        server = _FakeCDPServer(("127.0.0.1", 0), _FakeCDPHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            session = tappo_cdp.TappoSession(server.server_address[1], timeout=2)
+            try:
+                session.connect()
+                self.assertEqual(server.websocket_handshakes, 1)
+                for _ in range(4):
+                    state = session.read_state()
+                    self.assertTrue(state["logged_in"])
+                self.assertEqual(server.websocket_handshakes, 1)
+                self.assertEqual(
+                    sum(1 for method, _params in server.commands if method == "Runtime.evaluate"),
+                    5,  # one target validation plus four snapshots
+                )
+            finally:
+                session.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=1)
+
+    def test_command_batch_preserves_order_for_pet_input_events(self):
+        server = _FakeCDPServer(("127.0.0.1", 0), _FakeCDPHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            session = tappo_cdp.TappoSession(server.server_address[1], timeout=2)
+            try:
+                session.connect()
+                point = {"x": 321.5, "y": 123.5, "modifiers": 0, "pointerType": "mouse"}
+                results = session.command_batch([
+                    ("Input.dispatchMouseEvent", {**point, "type": "mouseMoved"}),
+                    ("Input.dispatchMouseEvent", {
+                        **point, "type": "mousePressed", "button": "left",
+                        "buttons": 1, "clickCount": 1,
+                    }),
+                    ("Input.dispatchMouseEvent", {
+                        **point, "type": "mouseReleased", "button": "left",
+                        "buttons": 0, "clickCount": 1,
+                    }),
+                ])
+                self.assertEqual(results, [{}, {}, {}])
+                self.assertEqual(
+                    [event[0] for event in server.events],
+                    ["mouseMoved", "mousePressed", "mouseReleased"],
+                )
+            finally:
+                session.close()
         finally:
             server.shutdown()
             server.server_close()
