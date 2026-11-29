@@ -138,7 +138,7 @@ class ProcessWatcherTests(unittest.TestCase):
         return watcher, kernel, pid_mock
 
     def test_repeated_liveness_checks_do_not_rescan_all_processes(self):
-        watcher, kernel, pid_patch = self.make_watcher()
+        watcher, kernel, pid_mock = self.make_watcher()
         self.assertTrue(watcher.refresh())
         for _ in range(25):
             self.assertTrue(watcher.is_running())
@@ -147,11 +147,11 @@ class ProcessWatcherTests(unittest.TestCase):
         self.assertEqual(len(kernel.wait_calls), 26)
 
     def test_cached_handle_detects_process_exit(self):
-        watcher, kernel, pid_patch = self.make_watcher()
+        watcher, kernel, pid_mock = self.make_watcher()
         self.assertTrue(watcher.refresh())
         kernel.alive["process-handle-1234"] = False
         self.assertFalse(watcher.is_running())
-        self.assertEqual(pid_patch.mock.call_count, 1)
+        self.assertEqual(pid_mock.call_count, 1)
         self.assertIn("process-handle-1234", kernel.closed)
 
     def test_handle_permission_failure_uses_safe_fallback(self):
