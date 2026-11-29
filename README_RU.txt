@@ -1,4 +1,4 @@
-﻿WUWA TAPPO COMPANION v1.7.7
+﻿WUWA TAPPO COMPANION v2.0.0
 ===========================
 
 Интерфейс v1.6.6
