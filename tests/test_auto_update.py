@@ -304,7 +304,7 @@ class AutomaticUpdateTests(unittest.TestCase):
             self.assertFalse(destination.read_bytes().startswith(bytes((239, 187, 191))))
 
             non_ascii_source = Path(folder) / "non_ascii.ps1"
-            non_ascii_source.write_text("$message = 'ошибка'\\n", encoding="utf-8")
+            non_ascii_source.write_text("$message = 'ошибка'\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "ASCII-only"):
                 app.write_ascii_powershell_script(non_ascii_source, destination)
 
@@ -363,10 +363,8 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("Get-Process -Id $ParentProcessId", source)
         self.assertIn("Copy-Item -LiteralPath $ArchivePath -Destination $TargetExePath -Force", source)
         self.assertNotIn("Get-CimInstance", source)
-        self.assertIn('Write-UpdateLog "EXE updater script started;', source)
-        self.assertIn("Write-UpdateStatus 'helper-started' 'script-start'", source)
-        self.assertIn("Write-UpdateStatus 'ready' 'preflight'", source)
-        self.assertIn("Write-UpdateStatus 'error' 'update' $message", source)
+        self.assertIn("[System.IO.File]::WriteAllText($ReadyPath, 'ready'", source)
+        self.assertNotIn("Write-UpdateStatus", source)
 
         app_source = (root / "wuwa_tappo_companion.py").read_text(encoding="utf-8-sig")
         self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
