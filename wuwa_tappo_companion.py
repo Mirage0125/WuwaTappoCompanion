@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.9"
+VERSION = "1.7.10"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -3920,15 +3920,18 @@ class CompanionApp:
             )
             self._remember_tappo_for_update_restart()
             self._save_settings()
-            installer_process = subprocess.Popen(
-                arguments,
-                cwd=str(target_exe.parent),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=creation_flags,
-            )
+            output_path = bootstrap_dir / "powershell-output.log"
+            with output_path.open("w", encoding="utf-8", errors="replace") as output_stream:
+                installer_process = subprocess.Popen(
+                    arguments,
+                    cwd=str(target_exe.parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=output_stream,
+                    stderr=subprocess.STDOUT,
+                    close_fds=True,
+                    creationflags=creation_flags,
+                )
+            self._update_installer_output_path = output_path
             self._update_install_started = True
             self._update_installer_process = installer_process
             self._update_installer_ready_path = ready_path
@@ -3938,7 +3941,8 @@ class CompanionApp:
             )
             write_launch_log(
                 f"Запущен отдельный PowerShell-установщик EXE v{release.version}; "
-                f"ожидаю предварительной проверки; target={target_exe}"
+                f"ожидаю предварительной проверки; target={target_exe}; "
+                f"helper={helper_path}; ready={ready_path}; output={output_path}"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4123,7 +4127,18 @@ class CompanionApp:
             write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
 
     def _fail_update_installer_start(self, message: str) -> None:
-        """Leave Companion running and stop retry loops when the updater cannot start."""
+        """Leave Companion running and preserve PowerShell diagnostics when startup fails."""
+        output_path = getattr(self, "_update_installer_output_path", None)
+        if output_path is not None:
+            try:
+                if output_path.is_file():
+                    output = output_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if output:
+                        message += "\n\nВывод PowerShell:\n" + output[-3500:]
+                message += "\n\nФайл вывода PowerShell: " + str(output_path)
+            except OSError as exc:
+                message += "\n\nНе удалось прочитать вывод PowerShell: " + str(exc)
+            self._update_installer_output_path = None
         self._update_install_started = False
         self._update_installer_process = None
         self._update_installer_ready_path = None
