@@ -322,7 +322,11 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
         self.assertIn("stdout=output_stream", app_source)
         self.assertIn("stderr=subprocess.STDOUT", app_source)
-        self.assertIn("Вывод PowerShell:", app_source)
+        self.assertIn("Диагностика PowerShell:", app_source)
+        self.assertIn("build_exe_update_bootstrap_arguments(", app_source)
+        self.assertIn('status_path = bootstrap_dir / "updater-status.json"', app_source)
+        self.assertIn('creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)', app_source)
+        self.assertNotIn("DETACHED_PROCESS", app_source.split("def _try_install_pending_exe_update", 1)[1].split("def _download_update_release", 1)[0])
 
 if __name__ == "__main__":
     unittest.main()
