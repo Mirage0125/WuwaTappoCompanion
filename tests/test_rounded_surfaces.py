@@ -69,6 +69,9 @@ class RoundedSurfaceTests(unittest.TestCase):
             re.search(r"border_width\s*=\s*(?:1(?:\.0)?|1\.5|2(?:\.0)?)\b", source)
         )
         self.assertIn('width=self.OUTLINE_WIDTH', source)
+        switch = source.split('    def _make_switch(', 1)[1].split('    def _build_settings_page', 1)[0]
+        self.assertGreaterEqual(switch.count('width=UI_OUTLINE_WIDTH'), 5)
+        self.assertIn('inset = UI_OUTLINE_WIDTH / 2 + 0.5', switch)
         self.assertIn('joinstyle="round"', source)
 
 

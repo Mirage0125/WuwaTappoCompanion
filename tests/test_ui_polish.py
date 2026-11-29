@@ -37,11 +37,61 @@ class UiPolishTests(unittest.TestCase):
         self.assertIn('detail_fill = p["accent"] if selected_mode else p["panel_alt"]', source)
         self.assertIn('detail_fill = self.palette["accent"] if selected else self.palette["panel_alt"]', source)
 
-    def test_accent_switches_and_navigation_use_dark_selection_outline(self):
+    def test_inactive_and_disabled_buttons_use_the_light_outline(self):
         from pathlib import Path
         source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
-        self.assertIn('track_outline = p["selection_outline"]', source)
-        self.assertIn('highlightbackground=self.palette["selection_outline"]', source)
+        self.assertIn('outline = self._disabled_outline if self._state == "disabled" else self._outline', source)
+        self.assertIn('disabledoutline=p["outline"]', source)
+        self.assertIn('outline=p["outline"], radius=12', source)
+        self.assertNotIn(
+            'bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],\n                  outline=p["selection_outline"]',
+            source,
+        )
+
+    def test_navigation_uses_rounded_buttons_instead_of_square_tk_buttons(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('self.nav_buttons: dict[str, RoundedButton] = {}', source)
+        self.assertIn('btn = RoundedButton(', source)
+        self.assertIn('image=self._nav_icon(page, False), compound="left"', source)
+        self.assertIn('self.create_image(', source)
+        self.assertNotIn('highlightthickness=2 if selected else 0', source)
+
+    def test_companion_count_label_uses_the_regular_ui_font(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn('use_numeric_font = bool(options.pop("numeric_font", True))', source)
+        self.assertIn('if not use_numeric_font:', source)
+        self.assertIn('font=self._ui_font(9), numeric_font=False', source)
+        # Preserve the pre-existing number-font behavior for balance counters.
+        ui_font = ("Faberge", 9, "normal")
+        self.assertEqual(
+            app.font_for_label_text(ui_font, "Lagu Sans", "Баланс: 12345"),
+            ("Lagu Sans", 9, "normal"),
+        )
+
+    def test_mode_descriptions_wrap_to_the_actual_card_width(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        self.assertIn(
+            'self._bind_responsive_wrap(\n                description_label, max_width=195, horizontal_inset=24)',
+            source,
+        )
+        self.assertIn(
+            'self._bind_responsive_wrap(\n                detail_hint, max_width=195, horizontal_inset=24)',
+            source,
+        )
+        self.assertNotIn('wraplength=int(195 * scale), justify="center").pack(', source)
+
+    def test_switches_follow_the_inactive_and_active_palette_with_shared_contours(self):
+        from pathlib import Path
+        source = Path(app.__file__).resolve().read_text(encoding="utf-8-sig")
+        switch = source.split('    def _make_switch(', 1)[1].split('    def _build_settings_page', 1)[0]
+        self.assertIn('track_fill = p["accent"] if enabled else p["panel_alt"]', switch)
+        self.assertIn('track_outline = p["selection_outline"] if enabled else p["outline"]', switch)
+        self.assertGreaterEqual(switch.count('width=UI_OUTLINE_WIDTH'), 5)
+        self.assertNotIn('1.3 * scale', switch)
+        self.assertNotIn('1.0 * scale', switch)
 
     def test_target_status_is_wrapped_inside_its_own_frame(self):
         from pathlib import Path

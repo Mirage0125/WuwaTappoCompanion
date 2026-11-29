@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.14"
+VERSION = "1.7.15"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -1431,9 +1431,9 @@ class RoundedButton(tk.Canvas):
     def __init__(self, parent, *, text="", textvariable=None, command=None,
                  bg="#ffffff", fg="#222222", activebackground=None, activeforeground=None,
                  font=("Georgia", 10), number_font=None, padx=14, pady=8, radius=13, state="normal",
-                 disabledforeground=None, disabledbackground=None,
+                 disabledforeground=None, disabledbackground=None, disabledoutline=None,
                  cursor="hand2", anchor="center", outline=None,
-                 outside=None, **kwargs):
+                 outside=None, image=None, compound="left", **kwargs):
         try:
             self._translator = getattr(parent.winfo_toplevel(), "_companion_translate", None)
         except (tk.TclError, AttributeError):
@@ -1459,6 +1459,10 @@ class RoundedButton(tk.Canvas):
         self._disabled_fill = disabledbackground or bg
         self._anchor = anchor
         self._outline = outline or bg
+        self._disabled_outline = disabledoutline or self._outline
+        self._image = image
+        self._compound = compound
+        self._image_gap = max(6, int(self._padx * 0.6))
         self._hovered = False
         super().__init__(parent, bg=self._outside, bd=0, highlightthickness=0,
                          cursor=cursor, takefocus=True, **kwargs)
@@ -1485,8 +1489,13 @@ class RoundedButton(tk.Canvas):
     def _preferred_size(self):
         if self._font_obj is None:
             self._refresh_font()
-        return (max(28, self._font_obj.measure(self._text) + self._padx * 2),
-                max(28, self._font_obj.metrics("linespace") + self._pady * 2))
+        content_width = self._font_obj.measure(self._text)
+        content_height = self._font_obj.metrics("linespace")
+        if self._image is not None and self._compound == "left":
+            content_width += self._image.width() + self._image_gap
+            content_height = max(content_height, self._image.height())
+        return (max(28, content_width + self._padx * 2),
+                max(28, content_height + self._pady * 2))
 
     def _refresh_text(self, *_):
         if self._textvariable is not None:
@@ -1506,6 +1515,7 @@ class RoundedButton(tk.Canvas):
         fg = self._disabled_fg if self._state == "disabled" else (
             self._active_fg if self._hovered else self._fg
         )
+        outline = self._disabled_outline if self._state == "disabled" else self._outline
         inset = self.OUTLINE_WIDTH / 2.0 + 0.5
         radius = min(float(self._radius), (height - 2*inset) / 2, (width - 2*inset) / 2)
         left, top, right, bottom = inset, inset, width-inset, height-inset
@@ -1520,12 +1530,34 @@ class RoundedButton(tk.Canvas):
                 points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
         coords = [value for point in points for value in point]
         self.delete("all")
-        self.create_polygon(*coords, fill=fill, outline=self._outline,
+        self.create_polygon(*coords, fill=fill, outline=outline,
                              width=self.OUTLINE_WIDTH, smooth=False,
                              joinstyle="round", tags="rounded-button")
-        x = width / 2 if self._anchor == "center" else (self._padx if self._anchor == "w" else width-self._padx)
-        self.create_text(x, height / 2, text=self._text, fill=fg, font=self._font_obj,
-                         anchor=self._anchor, tags="rounded-button-text")
+        if self._image is not None and self._compound == "left":
+            image_width = self._image.width()
+            text_width = self._font_obj.measure(self._text)
+            content_width = image_width + self._image_gap + text_width
+            if self._anchor == "w":
+                content_left = self._padx
+            elif self._anchor == "e":
+                content_left = width - self._padx - content_width
+            else:
+                content_left = (width - content_width) / 2
+            self.create_image(
+                content_left + image_width / 2, height / 2,
+                image=self._image, anchor="center", tags="rounded-button-icon",
+            )
+            self.create_text(
+                content_left + image_width + self._image_gap, height / 2,
+                text=self._text, fill=fg, font=self._font_obj,
+                anchor="w", tags="rounded-button-text",
+            )
+        else:
+            x = width / 2 if self._anchor == "center" else (
+                self._padx if self._anchor == "w" else width-self._padx
+            )
+            self.create_text(x, height / 2, text=self._text, fill=fg, font=self._font_obj,
+                             anchor=self._anchor, tags="rounded-button-text")
 
     def _on_enter(self, _event=None):
         self._hovered = True
@@ -1552,7 +1584,8 @@ class RoundedButton(tk.Canvas):
         canvas_options = {}
         custom = {"text", "textvariable", "command", "bg", "background", "fg", "foreground",
                   "activebackground", "activeforeground", "font", "number_font", "padx", "pady", "radius",
-                  "state", "disabledforeground", "disabledbackground", "anchor", "outline", "cursor", "selectcolor", "outside"}
+                  "state", "disabledforeground", "disabledbackground", "disabledoutline", "anchor",
+                  "outline", "image", "compound", "cursor", "selectcolor", "outside"}
         for key, value in kwargs.items():
             if key not in custom:
                 canvas_options[key] = value
@@ -1594,14 +1627,24 @@ class RoundedButton(tk.Canvas):
                 self._disabled_fg = value
             elif key == "disabledbackground":
                 self._disabled_fill = value
+            elif key == "disabledoutline":
+                self._disabled_outline = value
             elif key == "anchor":
                 self._anchor = value
             elif key == "outline":
                 self._outline = value
+            elif key == "image":
+                self._image = value
+            elif key == "compound":
+                self._compound = value
             elif key == "cursor":
                 canvas_options["cursor"] = value
             elif key == "selectcolor":
                 pass  # Backwards-compatible option from the former Radiobutton.
+        if any(key in kwargs for key in {"font", "number_font", "image", "compound", "padx", "pady"}):
+            preferred_width, preferred_height = self._preferred_size()
+            canvas_options["width"] = preferred_width
+            canvas_options["height"] = preferred_height
         result = super().configure(cnf, **canvas_options)
         if getattr(self, "_font_obj", None) is not None:
             self._redraw()
@@ -1614,7 +1657,9 @@ class RoundedButton(tk.Canvas):
                          "fg": self._fg, "foreground": self._fg, "state": self._state,
                          "font": self._font_spec,
                          "disabledbackground": self._disabled_fill,
-                         "disabledforeground": self._disabled_fg}
+                         "disabledforeground": self._disabled_fg,
+                         "disabledoutline": self._disabled_outline,
+                         "image": self._image}
         return custom_values[key] if key in custom_values else super().cget(key)
 
 
@@ -1816,6 +1861,7 @@ class CompanionApp:
         """
         options = dict(cnf or {}) if isinstance(cnf, dict) else {}
         options.update(kwargs)
+        use_numeric_font = bool(options.pop("numeric_font", True))
         base_font = options.get("font", self._ui_font(10))
         variable = options.get("textvariable")
         static_text = options.get("text", "")
@@ -1832,6 +1878,8 @@ class CompanionApp:
             return str(static_text or "")
 
         def selected_font():
+            if not use_numeric_font:
+                return base_font
             return font_for_label_text(
                 base_font, getattr(self, "number_font_family", "Segoe UI"), current_text()
             )
@@ -2473,7 +2521,7 @@ class CompanionApp:
 
         nav = tk.Frame(parent, bg=p["sidebar"])
         nav.pack(fill="x", pady=int(10 * scale))
-        self.nav_buttons: dict[str, tk.Button] = {}
+        self.nav_buttons: dict[str, RoundedButton] = {}
         entries = (
             ("home", "Главная"),
             ("auto", "Авто"),
@@ -2481,13 +2529,12 @@ class CompanionApp:
             ("logs", "Логи"),
         )
         for page, label in entries:
-            btn = tk.Button(
-                nav, text=self._t(label), image=self._nav_icon(page, False), compound="left",
+            btn = RoundedButton(
+                nav, text=label, image=self._nav_icon(page, False), compound="left",
                 anchor="w", command=lambda p=page: self._show_page(p),
                 bg=p["sidebar"], fg=p["button_text"], activebackground=p["sidebar"],
-                activeforeground=p["button_text"], relief="flat", bd=0,
-                highlightthickness=0, highlightbackground=p["selection_outline"],
-                highlightcolor=p["selection_outline"],
+                activeforeground=p["button_text"], outside=p["sidebar"], outline=p["sidebar"],
+                radius=max(12, int(14 * scale)),
                 padx=int(18 * scale), pady=int(11 * scale), cursor="hand2",
                 font=self._ui_font(14),
             )
@@ -2594,16 +2641,17 @@ class CompanionApp:
             bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel"],
             outline=p["selection_outline"], radius=12,
             disabledbackground=p["panel_alt"], disabledforeground=p["muted"],
+            disabledoutline=p["outline"],
             padx=int(14 * scale), pady=int(9 * scale), font=self._ui_font(10, "bold"), cursor="hand2")
         self.launch_tappo_button.pack(side="left", fill="x", expand=True)
         self.select_tappo_button = RoundedButton(
             launch_row, text="Выбрать файл…", command=self.choose_tappo_executable,
-            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
             padx=int(11 * scale), pady=int(9 * scale), font=self._ui_font(9), cursor="hand2")
         self.select_tappo_button.pack(side="left", padx=(int(8 * scale), 0))
         self.legacy_cleanup_button = RoundedButton(
             launch_row, text="Проверить зависшую запись CDP", command=self.cleanup_legacy_cdp_setup,
-            bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
+            bg=p["panel_alt"], fg=p["warning"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
             padx=int(8 * scale), pady=int(9 * scale), font=self._ui_font(8), cursor="hand2")
         launch_hint = self._smart_label(
             launch, text="Для баланса и таймеров запускай Tappo этой кнопкой. Windows может запросить UAC.",
@@ -2673,16 +2721,20 @@ class CompanionApp:
                 radius=max(12, int(17 * scale)),
                 padx=int(9 * scale), pady=int(11 * scale))
             detail_card.pack(fill="both", expand=True)
-            self._smart_label(
+            description_label = self._smart_label(
                 detail_card, text=description, bg=detail_fill, fg=p["text"],
-                font=self._ui_font(9), wraplength=int(195 * scale), justify="center").pack(
-                    fill="x", expand=True)
+                font=self._ui_font(9), wraplength=int(195 * scale), justify="center")
+            description_label.pack(fill="x", expand=True)
             detail_hint = self._smart_label(
                 detail_card, text=detail, bg=detail_fill,
                 fg=p["text"] if selected_mode else p["muted"],
                 font=self._ui_font(8), wraplength=int(195 * scale), justify="center")
             detail_hint._mode_unselected_fg = p["muted"]
             detail_hint.pack(fill="x", pady=(6, 0))
+            self._bind_responsive_wrap(
+                description_label, max_width=195, horizontal_inset=24)
+            self._bind_responsive_wrap(
+                detail_hint, max_width=195, horizontal_inset=24)
             self.mode_buttons.append(radio)
             self.mode_card_frames[value] = (pill, detail_card, radio)
         self._bind_responsive_card_row(mode_grid, mode_columns, base_threshold=930, gap=9)
@@ -2723,12 +2775,14 @@ class CompanionApp:
             target_actions, text="Выбрать", command=self.choose_target,
             bg=p["accent"], fg=p["button"], activebackground=p["accent_edge"], outside=p["panel"], outline=p["selection_outline"], radius=12,
             disabledbackground=p["panel_alt"], disabledforeground=p["muted"],
+            disabledoutline=p["outline"],
             font=self._ui_font(9, "bold"), padx=10, pady=7, cursor="hand2")
         self.target_select_button.pack(fill="x", pady=(0, 5))
         self.target_clear_button = RoundedButton(
             target_actions, text="Сбросить", command=self.clear_target,
-            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12,
-            disabledbackground=p["panel"], disabledforeground=p["muted"],
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12,
+            disabledbackground=p["panel_alt"], disabledforeground=p["muted"],
+            disabledoutline=p["outline"],
             font=self._ui_font(9), padx=10, pady=7, cursor="hand2")
         self.target_clear_button.pack(fill="x")
 
@@ -2768,7 +2822,7 @@ class CompanionApp:
         self._smart_label(state, textvariable=self.status_var, bg=p["panel"], fg=p["text"],
                  font=self._ui_font(10, "bold")).pack(anchor="w", pady=(8, 2))
         self._smart_label(state, textvariable=self.session_count_var, bg=p["panel"], fg=p["muted"],
-                 font=self._ui_font(9)).pack(anchor="w")
+                 font=self._ui_font(9), numeric_font=False).pack(anchor="w")
         state_chest_label = self._smart_label(
             state, textvariable=self.chest_auto_status_var, bg=p["panel"], fg=p["muted"],
             font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
@@ -2850,11 +2904,11 @@ class CompanionApp:
             h = max(1, canvas.winfo_height())
             enabled = bool(variable.get())
             p = self.palette
-            inset = max(1.0, 1.2 * scale)
+            inset = UI_OUTLINE_WIDTH / 2 + 0.5
             left, top, right, bottom = inset, inset, w - inset, h - inset
             radius = (bottom - top) / 2
-            track_fill = p["accent"] if enabled else p["panel"]
-            track_outline = p["selection_outline"]
+            track_fill = p["accent"] if enabled else p["panel_alt"]
+            track_outline = p["selection_outline"] if enabled else p["outline"]
             # Three touching native primitives create a true capsule without
             # PNG assets, diagonal joins or antialiasing gaps at the corners.
             canvas.create_rectangle(left + radius, top, right - radius, bottom,
@@ -2864,22 +2918,22 @@ class CompanionApp:
             canvas.create_oval(right - 2 * radius, top, right, bottom,
                                fill=track_fill, outline="", tags="track")
             canvas.create_line(left + radius, top, right - radius, top,
-                               fill=track_outline, width=max(1.0, 1.3 * scale))
+                               fill=track_outline, width=UI_OUTLINE_WIDTH)
             canvas.create_line(left + radius, bottom, right - radius, bottom,
-                               fill=track_outline, width=max(1.0, 1.3 * scale))
+                               fill=track_outline, width=UI_OUTLINE_WIDTH)
             canvas.create_arc(left, top, left + 2 * radius, bottom,
                               start=90, extent=180, style="arc", outline=track_outline,
-                              width=max(1.0, 1.3 * scale))
+                              width=UI_OUTLINE_WIDTH)
             canvas.create_arc(right - 2 * radius, top, right, bottom,
                               start=270, extent=180, style="arc", outline=track_outline,
-                              width=max(1.0, 1.3 * scale))
+                              width=UI_OUTLINE_WIDTH)
             knob_r = max(10.0, (bottom - top) * 0.34)
             knob_x = right - radius if enabled else left + radius
             knob_y = h / 2
             canvas.create_oval(knob_x - knob_r, knob_y - knob_r,
                                knob_x + knob_r, knob_y + knob_r,
-                               fill=p["button"], outline=p["selection_outline"],
-                               width=max(1.0, 1.0 * scale))
+                               fill=p["button"], outline=track_outline,
+                               width=UI_OUTLINE_WIDTH)
             label_x = left + (right - left) * (0.72 if not enabled else 0.28)
             canvas.create_text(label_x, h / 2, text=self._t(switch_state_label(enabled)),
                                fill=p["button"], font=self._ui_font(8, "bold"),
@@ -2904,9 +2958,8 @@ class CompanionApp:
         canvas.bind("<Key-space>", toggle)
         canvas.bind("<Enter>", lambda _event: (state.__setitem__("hover", True), redraw()))
         canvas.bind("<Leave>", lambda _event: (state.__setitem__("hover", False), redraw()))
-        canvas.bind("<FocusIn>", lambda _event: canvas.configure(
-            highlightthickness=1, highlightbackground=self.palette["selection_outline"]))
-        canvas.bind("<FocusOut>", lambda _event: canvas.configure(highlightthickness=0))
+        # The switch track already supplies a visible rounded focus target;
+        # avoid Tk's square one-pixel focus rectangle around the Canvas.
         canvas.after_idle(redraw)
         return canvas
 
@@ -2923,8 +2976,8 @@ class CompanionApp:
         hotkey_actions.pack(anchor="e", pady=2)
         self.hotkey_reset_button = RoundedButton(
             hotkey_actions, text="По умолчанию", command=self._reset_hotkey,
-            bg=p["panel"], fg=p["text"], activebackground=p["accent"], outside=p["panel_alt"],
-            outline=p["selection_outline"], radius=12, padx=9, pady=7, cursor="hand2",
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["panel_alt"],
+            outline=p["outline"], radius=12, padx=9, pady=7, cursor="hand2",
             font=self._ui_font(8, "bold"))
         self.hotkey_reset_button.pack(side="left", padx=(0, 6))
         self.hotkey_button = RoundedButton(
@@ -3008,8 +3061,8 @@ class CompanionApp:
         self.restart_companion_button = RoundedButton(
             update_controls, text=self._t("Перезагрузить компаньона"),
             command=self._restart_companion,
-            bg=p["panel"], fg=p["text"], activebackground=p["accent"],
-            outside=p["panel_alt"], outline=p["selection_outline"], radius=12,
+            bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"],
+            outside=p["panel_alt"], outline=p["outline"], radius=12,
             padx=10, pady=7, font=self._ui_font(8, "bold"), cursor="hand2")
         self.restart_companion_button.pack(fill="x", expand=True, pady=(4, 0))
         self.update_check_status_label = self._smart_label(
@@ -3048,7 +3101,7 @@ class CompanionApp:
         self.legacy_cleanup_button_settings = RoundedButton(
             safety, text="Проверить и очистить зависшую запись CDP",
             command=self.cleanup_legacy_cdp_setup, bg=p["panel_alt"], fg=p["warning"],
-            activebackground=p["accent"], outside=p["panel"], outline=p["selection_outline"], radius=12, padx=10, pady=7,
+            activebackground=p["accent"], outside=p["panel"], outline=p["outline"], radius=12, padx=10, pady=7,
             font=self._ui_font(9), cursor="hand2")
         self.legacy_cleanup_button_settings.pack(anchor="w")
 
@@ -3062,13 +3115,13 @@ class CompanionApp:
                   outline=p["selection_outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left")
         RoundedButton(toolbar, text="Копировать всё", command=self._copy_all_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["selection_outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["outline"], radius=12, padx=12, pady=6, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Копировать выделенное", command=self._copy_selected_logs,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["selection_outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["outline"], radius=12, padx=10, pady=6, font=self._ui_font(8), cursor="hand2").pack(side="left", padx=(7, 0))
         RoundedButton(toolbar, text="Открыть папку логов", command=self._open_log_folder,
                   bg=p["panel_alt"], fg=p["text"], activebackground=p["accent"], outside=p["body"],
-                  outline=p["selection_outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
+                  outline=p["outline"], radius=12, padx=12, pady=7, font=self._ui_font(9), cursor="hand2").pack(side="left", padx=(7, 0))
         panel = self._panel(page, padx=8, pady=8)
         panel.pack(fill="both", expand=True)
         text_shell = RoundedFrame(panel, fill=p["entry"], outside=p["panel"],
@@ -3145,9 +3198,7 @@ class CompanionApp:
                              image=self._nav_icon(key, selected),
                              activebackground=self.palette["accent"] if selected else self.palette["sidebar"],
                              activeforeground=self.palette["button"] if selected else self.palette["button_text"],
-                             highlightthickness=2 if selected else 0,
-                             highlightbackground=self.palette["selection_outline"],
-                             highlightcolor=self.palette["selection_outline"],
+                             outline=self.palette["selection_outline"] if selected else self.palette["sidebar"],
                              font=self._ui_font(14, "bold" if selected else "normal"))
         if name in {"home", "auto"}:
             self.action_footer.pack(fill="x", side="bottom")
