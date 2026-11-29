@@ -272,88 +272,25 @@ class AutomaticUpdateTests(unittest.TestCase):
 
 
 
-    def test_exe_update_bootstrap_is_encoded_and_writes_trace_before_helper(self):
+    def test_exe_update_command_uses_direct_file_execution(self):
         values = {
             "TargetExePath": r"C:\Users\Test\Downloads\Companion.exe",
             "ArchivePath": r"C:\Users\Test\AppData\updates\new.exe",
             "ParentProcessId": 4321,
-            "ExpectedVersion": "1.7.13",
-            "BackupRoot": r"C:\Users\O'Brien\AppData\backups",
+            "ExpectedVersion": "1.7.16",
+            "BackupRoot": r"C:\Users\Test\AppData\backups",
             "LogPath": r"C:\Users\Test\AppData\logs\launch.log",
             "ReadyPath": r"C:\Users\Test\Temp\updater.ready",
-            "StatusPath": r"C:\Users\Test\Temp\updater-status.json",
         }
-        args = app.build_exe_update_bootstrap_arguments(
-            Path(r"C:\Users\Test\Temp\auto_update_exe.ps1"),
-            values,
-            Path(r"C:\Users\Test\Temp\powershell-output.log"),
-            Path(values["StatusPath"]),
+        args = app.build_exe_update_arguments(
+            Path(r"C:\Users\Test\Temp\auto_update_exe.ps1"), values
         )
-        self.assertTrue(args[0].lower().endswith("powershell.exe"))
-        self.assertIn("-EncodedCommand", args)
-        self.assertNotIn("-File", args)
-        encoded = args[args.index("-EncodedCommand") + 1]
-        import base64
-        bootstrap = base64.b64decode(encoded).decode("utf-16-le")
-        self.assertLess(bootstrap.index("POWERSHELL BOOTSTRAP STARTED"), bootstrap.index("& $helperPath @helperArguments"))
-        self.assertIn("Write-BootstrapStatus 'bootstrap-started' 'bootstrap'", bootstrap)
-        self.assertIn("Write-BootstrapStatus 'error' 'bootstrap' $detail", bootstrap)
-        self.assertIn("O''Brien", bootstrap)
+        self.assertIn("-File", args)
+        self.assertNotIn("-EncodedCommand", args)
+        self.assertEqual(args[args.index("-ParentProcessId") + 1], "4321")
+        self.assertEqual(args[args.index("-ExpectedVersion") + 1], "1.7.16")
 
-    @unittest.skipUnless(app.IS_WINDOWS, "Requires Windows PowerShell")
-    def test_exe_update_bootstrap_starts_powershell_and_invokes_helper(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            helper = root / "probe-helper.ps1"
-            helper.write_text(
-                "param(\n"
-                "    [string]$TargetExePath, [string]$ArchivePath, [int]$ParentProcessId,\n"
-                "    [string]$ExpectedVersion, [string]$BackupRoot, [string]$LogPath,\n"
-                "    [string]$ReadyPath, [string]$StatusPath\n"
-                ")\n"
-                "Write-Output 'HELPER_REACHED'\n",
-                encoding="utf-8-sig",
-            )
-            trace = root / "powershell-trace.log"
-            stdout_path = root / "powershell-output.log"
-            status_path = root / "updater-status.json"
-            values = {
-                "TargetExePath": str(root / "Companion.exe"),
-                "ArchivePath": str(root / "new.exe"),
-                "ParentProcessId": 4321,
-                "ExpectedVersion": "1.7.14",
-                "BackupRoot": str(root / "backups"),
-                "LogPath": str(root / "launch.log"),
-                "ReadyPath": str(root / "updater.ready"),
-                "StatusPath": str(status_path),
-            }
-            command = app.build_exe_update_bootstrap_arguments(
-                helper, values, trace, status_path
-            )
-            with stdout_path.open("w", encoding="utf-8") as output_stream:
-                process = app.subprocess.Popen(
-                    command,
-                    stdin=app.subprocess.DEVNULL,
-                    stdout=output_stream,
-                    stderr=app.subprocess.STDOUT,
-                    close_fds=True,
-                    creationflags=getattr(app.subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                return_code = process.wait(timeout=20)
-
-            stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
-            self.assertEqual(return_code, 0, stdout_text + "\n" + trace.read_text(encoding="utf-8", errors="replace"))
-            trace_text = trace.read_text(encoding="utf-8", errors="replace")
-            self.assertIn("POWERSHELL BOOTSTRAP STARTED", trace_text)
-            self.assertIn("INVOKING EXE UPDATER", trace_text)
-            self.assertIn("EXE UPDATER SCRIPT RETURNED", trace_text)
-            self.assertIn("HELPER_REACHED", stdout_text)
-            status = json.loads(status_path.read_text(encoding="utf-8-sig"))
-            self.assertEqual(status["status"], "helper-returned")
-            self.assertEqual(status["stage"], "bootstrap")
-
-
-    def test_exe_updater_script_is_ascii_and_copied_without_utf8_ambiguity(self):
+    def test_exe_updater_script_is_ascii_and_copied_without_encoding_ambiguity(self):
         root = Path(__file__).resolve().parents[1]
         source = root / "scripts" / "auto_update_exe.ps1"
         source_text = source.read_text(encoding="utf-8-sig")
@@ -364,12 +301,51 @@ class AutomaticUpdateTests(unittest.TestCase):
             result = app.write_ascii_powershell_script(source, destination)
             self.assertEqual(result, destination)
             self.assertEqual(destination.read_bytes(), source_text.encode("ascii"))
-            self.assertFalse(destination.read_bytes().startswith(b"\\xef\\xbb\\xbf"))
+            self.assertFalse(destination.read_bytes().startswith(bytes((239, 187, 191))))
 
             non_ascii_source = Path(folder) / "non_ascii.ps1"
             non_ascii_source.write_text("$message = 'ошибка'\\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "ASCII-only"):
                 app.write_ascii_powershell_script(non_ascii_source, destination)
+
+    @unittest.skipUnless(app.IS_WINDOWS, "Requires Windows PowerShell")
+    def test_direct_exe_update_command_runs_a_helper(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            helper = root / "probe-helper.ps1"
+            helper.write_text(
+                "param([string]$TargetExePath, [string]$ArchivePath, [int]$ParentProcessId, "
+                "[string]$ExpectedVersion, [string]$BackupRoot, [string]$LogPath, [string]$ReadyPath)\\n"
+                "Set-Content -LiteralPath $ReadyPath -Value 'ready'\\n"
+                "Write-Output 'HELPER_REACHED'\\n",
+                encoding="ascii",
+            )
+            ready = root / "ready.txt"
+            values = {
+                "TargetExePath": str(root / "Companion.exe"),
+                "ArchivePath": str(root / "new.exe"),
+                "ParentProcessId": 4321,
+                "ExpectedVersion": "1.7.16",
+                "BackupRoot": str(root / "backups"),
+                "LogPath": str(root / "launch.log"),
+                "ReadyPath": str(ready),
+            }
+            command = app.build_exe_update_arguments(helper, values)
+            output_path = root / "powershell-output.log"
+            with output_path.open("w", encoding="utf-8") as output_stream:
+                process = app.subprocess.Popen(
+                    command,
+                    stdin=app.subprocess.DEVNULL,
+                    stdout=output_stream,
+                    stderr=app.subprocess.STDOUT,
+                    close_fds=True,
+                    creationflags=getattr(app.subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return_code = process.wait(timeout=20)
+            output = output_path.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(return_code, 0, output)
+            self.assertTrue(ready.is_file(), output)
+            self.assertIn("HELPER_REACHED", output)
 
     def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
         root = Path(__file__).resolve().parents[1]
@@ -383,8 +359,10 @@ class AutomaticUpdateTests(unittest.TestCase):
         source = (root / "scripts" / "auto_update_exe.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("$restartProcess = Start-Process -FilePath $TargetExePath", source)
         self.assertIn("Previous EXE restored from backup", source)
-        self.assertIn("Current Companion version restarted after the update failed", source)
         self.assertTrue(all(ord(character) < 128 for character in source))
+        self.assertIn("Get-Process -Id $ParentProcessId", source)
+        self.assertIn("Copy-Item -LiteralPath $ArchivePath -Destination $TargetExePath -Force", source)
+        self.assertNotIn("Get-CimInstance", source)
         self.assertIn('Write-UpdateLog "EXE updater script started;', source)
         self.assertIn("Write-UpdateStatus 'helper-started' 'script-start'", source)
         self.assertIn("Write-UpdateStatus 'ready' 'preflight'", source)
@@ -394,13 +372,9 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn('output_path = bootstrap_dir / "powershell-output.log"', app_source)
         self.assertIn("stdout=output_stream", app_source)
         self.assertIn("stderr=subprocess.STDOUT", app_source)
-        self.assertIn("Trace запуска PowerShell:", app_source)
-        self.assertIn("build_exe_update_bootstrap_arguments(", app_source)
+        self.assertIn("build_exe_update_arguments(helper_path, values)", app_source)
         self.assertIn("write_ascii_powershell_script(source_helper, helper_path)", app_source)
-        self.assertIn('trace_path = bootstrap_dir / "powershell-trace.log"', app_source)
-        self.assertIn('status_path = bootstrap_dir / "updater-status.json"', app_source)
-        self.assertIn('creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)', app_source)
-        self.assertNotIn("DETACHED_PROCESS", app_source.split("def _try_install_pending_exe_update", 1)[1].split("def _download_update_release", 1)[0])
+        self.assertIn('self.root.after(150, self._poll_update_installer_start)', app_source)
 
 if __name__ == "__main__":
     unittest.main()
