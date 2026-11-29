@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.14"
+VERSION = "1.7.15"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -289,9 +289,8 @@ def discover_font_families(available: Iterable[str]) -> tuple[Optional[str], Opt
 
 
 def font_for_label_text(base_font, number_family: str, text: str):
-    """Use the numeric family only when the complete label is numeric."""
-    value = str(text or "")
-    if not any(character.isdigit() for character in value) or any(character.isalpha() for character in value):
+    """Use a Latin numeric family for any label string containing digits."""
+    if not any(character.isdigit() for character in str(text or "")):
         return base_font
     if isinstance(base_font, (tuple, list)) and len(base_font) >= 2:
         size = int(base_font[1])
@@ -1862,6 +1861,7 @@ class CompanionApp:
         """
         options = dict(cnf or {}) if isinstance(cnf, dict) else {}
         options.update(kwargs)
+        use_numeric_font = bool(options.pop("numeric_font", True))
         base_font = options.get("font", self._ui_font(10))
         variable = options.get("textvariable")
         static_text = options.get("text", "")
@@ -1878,6 +1878,8 @@ class CompanionApp:
             return str(static_text or "")
 
         def selected_font():
+            if not use_numeric_font:
+                return base_font
             return font_for_label_text(
                 base_font, getattr(self, "number_font_family", "Segoe UI"), current_text()
             )
@@ -2820,7 +2822,7 @@ class CompanionApp:
         self._smart_label(state, textvariable=self.status_var, bg=p["panel"], fg=p["text"],
                  font=self._ui_font(10, "bold")).pack(anchor="w", pady=(8, 2))
         self._smart_label(state, textvariable=self.session_count_var, bg=p["panel"], fg=p["muted"],
-                 font=self._ui_font(9)).pack(anchor="w")
+                 font=self._ui_font(9), numeric_font=False).pack(anchor="w")
         state_chest_label = self._smart_label(
             state, textvariable=self.chest_auto_status_var, bg=p["panel"], fg=p["muted"],
             font=self._ui_font(9), wraplength=690, justify="left", anchor="w")
