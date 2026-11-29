@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
 from pathlib import Path

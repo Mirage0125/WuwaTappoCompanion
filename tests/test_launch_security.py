@@ -172,6 +172,7 @@ class TappoUpdateResumeTests(unittest.TestCase):
             auto_farm_on_start_var=self.FakeVar(auto_farm),
             auto_farm_start_pending=False,
             launch_pending=False,
+            launch_cdp_port=None,
             cdp_status_var=self.FakeVar(""),
             _save_settings=mock.Mock(),
             launch_tappo=mock.Mock(),
@@ -179,7 +180,10 @@ class TappoUpdateResumeTests(unittest.TestCase):
             root=object(),
         )
         def launch(**kwargs):
-            app.launch_pending = True
+            # Real _launch_tappo_impl returns after helper startup:
+            # launch_pending is false and the assigned CDP port confirms acceptance.
+            app.launch_pending = False
+            app.launch_cdp_port = 43125
         app.launch_tappo.side_effect = launch
         return app
 
