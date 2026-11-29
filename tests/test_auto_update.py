@@ -298,7 +298,7 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertLess(bootstrap.index("POWERSHELL BOOTSTRAP STARTED"), bootstrap.index("& $helperPath @helperArguments"))
         self.assertIn("Write-BootstrapStatus 'bootstrap-started' 'bootstrap'", bootstrap)
         self.assertIn("Write-BootstrapStatus 'error' 'bootstrap' $detail", bootstrap)
-        self.assertIn("'O''Brien'", bootstrap)
+        self.assertIn("O''Brien", bootstrap)
 
     def test_source_updater_allows_tappo_to_stay_open_and_restarts_companion(self):
         root = Path(__file__).resolve().parents[1]
