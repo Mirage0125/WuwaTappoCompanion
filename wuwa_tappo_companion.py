@@ -37,7 +37,7 @@ from localization import LocalizedStringVar, translate_text
 from update_checker import (LatestRelease, check_for_update, download_update_archive, download_exe_update, fetch_latest_release, is_newer_version)
 
 APP_NAME = "Wuwa Tappo Companion"
-VERSION = "1.7.15"
+VERSION = "1.7.16"
 GITHUB_REPOSITORY = "Mirage0125/WuwaTappoCompanion"
 UPDATE_CHECK_TIMEOUT_SECONDS = 4.0
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60.0
@@ -349,73 +349,50 @@ def _powershell_single_quote(value: str | Path | int) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def build_exe_update_bootstrap_arguments(
-    script_path: Path,
-    named_values: dict[str, str | int],
-    trace_path: Path,
-    status_path: Path,
-) -> list[str]:
-    """Build a self-logging, encoded PowerShell command for EXE replacement.
 
-    The first PowerShell statements write a trace and status file before the
-    bundled updater is invoked. This distinguishes a PowerShell startup failure
-    from a failure inside auto_update_exe.ps1.
-    """
-    required = {
-        "TargetExePath", "ArchivePath", "ParentProcessId", "ExpectedVersion",
-        "BackupRoot", "LogPath", "ReadyPath", "StatusPath",
-    }
-    missing = sorted(required - set(named_values))
+def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> Path:
+    """Copy a PowerShell helper as ASCII so Windows PowerShell 5.1 reads it safely."""
+    script_text = Path(source_path).read_text(encoding="utf-8-sig")
+    try:
+        script_bytes = script_text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("PowerShell helper must contain ASCII-only text") from exc
+    destination = Path(destination_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(script_bytes)
+    return destination
+
+
+def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> Path:
+    """Copy an ASCII-only PowerShell helper for Windows PowerShell 5.1."""
+    script_text = Path(source_path).read_text(encoding="utf-8-sig")
+    try:
+        script_bytes = script_text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("PowerShell helper must contain ASCII-only text") from exc
+    destination = Path(destination_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(script_bytes)
+    return destination
+
+
+def build_exe_update_arguments(script_path: Path, values: dict[str, str | int]) -> list[str]:
+    """Build a direct -File command for the small EXE replacement helper."""
+    required = (
+        "TargetExePath", "ArchivePath", "ParentProcessId",
+        "ExpectedVersion", "BackupRoot", "LogPath", "ReadyPath",
+    )
+    missing = [name for name in required if name not in values]
     if missing:
-        raise ValueError("Не заданы параметры EXE-обновления: " + ", ".join(missing))
-
-    helper_literal = _powershell_single_quote(script_path)
-    trace_literal = _powershell_single_quote(trace_path)
-    status_literal = _powershell_single_quote(status_path)
-    parameter_lines = ["$helperArguments = @{"]
-    for name, value in named_values.items():
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
-            raise ValueError(f"Недопустимое имя параметра PowerShell: {name}")
-        rendered = str(int(value)) if isinstance(value, int) else _powershell_single_quote(value)
-        parameter_lines.append(f"    {name} = {rendered}")
-    parameter_lines.append("}")
-
-    bootstrap = "\n".join([
-        "$ErrorActionPreference = 'Stop'",
-        f"$tracePath = {trace_literal}",
-        f"$statusPath = {status_literal}",
-        f"$helperPath = {helper_literal}",
-        "function Write-BootstrapTrace([string]$Message) {",
-        "    $line = '[{0}] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Message",
-        "    [System.IO.File]::AppendAllText($tracePath, $line + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))",
-        "}",
-        "function Write-BootstrapStatus([string]$Status, [string]$Stage, [string]$Detail = '') {",
-        "    $payload = @{ status = $Status; stage = $Stage; detail = $Detail; pid = $PID; time = (Get-Date).ToString('o') } | ConvertTo-Json -Compress",
-        "    [System.IO.File]::WriteAllText($statusPath, $payload, [System.Text.UTF8Encoding]::new($false))",
-        "}",
-        "try {",
-        "    Write-BootstrapTrace 'POWERSHELL BOOTSTRAP STARTED'",
-        "    Write-BootstrapStatus 'bootstrap-started' 'bootstrap'",
-        *parameter_lines,
-        "    Write-BootstrapTrace ('INVOKING EXE UPDATER: ' + $helperPath)",
-        "    & $helperPath @helperArguments",
-        "    Write-BootstrapTrace 'EXE UPDATER SCRIPT RETURNED'",
-        "    Write-BootstrapStatus 'helper-returned' 'bootstrap' ''",
-        "}",
-        "catch {",
-        "    $detail = $_.Exception.ToString()",
-        "    try { Write-BootstrapTrace ('BOOTSTRAP ERROR: ' + $detail) } catch { }",
-        "    try { Write-BootstrapStatus 'error' 'bootstrap' $detail } catch { }",
-        "    exit 1",
-        "}",
-    ])
-    encoded = base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
-    return [
-        powershell_executable(),
-        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+        raise ValueError("Missing EXE update parameters: " + ", ".join(missing))
+    arguments = [
+        powershell_executable(), "-NoLogo", "-NoProfile", "-NonInteractive",
         "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-        "-EncodedCommand", encoded,
+        "-File", str(script_path),
     ]
+    for name in required:
+        arguments.extend([f"-{name}", str(values[name])])
+    return arguments
 
 
 def build_powershell_encoded_arguments(
@@ -1800,9 +1777,7 @@ class CompanionApp:
         self._pending_exe_update: Optional[Path] = None
         self._update_download_busy = False
         self._update_install_started = False
-        self._update_installer_status_path: Optional[Path] = None
         self._update_installer_output_path: Optional[Path] = None
-        self._update_installer_trace_path: Optional[Path] = None
         self._update_installer_process: Optional[subprocess.Popen] = None
         self._update_installer_ready_path: Optional[Path] = None
         self._update_installer_started_at: Optional[float] = None
@@ -3835,7 +3810,7 @@ class CompanionApp:
         if self.manual_update_button is not None:
             self.manual_update_button.configure(state="normal", text="Проверить обновления")
         self.update_check_status_var.set(message)
-        write_launch_log(f"Ручная проверка GitHub не удалась: {message}")
+        write_launch_log("Manual GitHub update check failed; details are shown in the Companion UI")
 
     def _finish_manual_update_success(self, latest: LatestRelease) -> None:
         if self.closing:
@@ -3853,7 +3828,7 @@ class CompanionApp:
             self._handle_new_release(latest, user_requested=True)
         else:
             self.update_check_status_var.set(f"Обновлений нет · последняя {latest.version}")
-            write_launch_log(f"Ручная проверка GitHub: установлена последняя версия {VERSION}")
+            write_launch_log(f"Manual GitHub update check: v{VERSION} is up to date")
 
     def _start_update_check(self) -> None:
         """Start one non-blocking check for a newer stable GitHub release."""
@@ -3878,10 +3853,10 @@ class CompanionApp:
         except Exception as exc:
             # Update checking is best-effort. Offline mode, rate limits, DNS,
             # and GitHub downtime must not prevent normal Companion startup.
-            write_launch_log(f"Автопроверка GitHub не выполнена: {exc}")
+            write_launch_log(f"GitHub automatic update check failed: {type(exc).__name__}")
             return
         if release is None:
-            write_launch_log(f"Автопроверка GitHub: установлена последняя версия {VERSION}")
+            write_launch_log(f"GitHub automatic update check: v{VERSION} is up to date")
             return
         try:
             self.root.after(0, self._handle_new_release, release)
@@ -3895,7 +3870,7 @@ class CompanionApp:
             return
         self._pending_update_release = release
         write_launch_log(
-            f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
+            f"New Companion release found: v{release.version} (installed v{VERSION})"
         )
         if getattr(sys, "frozen", False):
             if self.auto_install_updates_var.get():
@@ -3915,7 +3890,7 @@ class CompanionApp:
             self.update_check_status_var.set(
                 f"Доступна версия {release.version} · автоустановка выключена"
             )
-            write_launch_log("Автоустановка выключена; Companion оставлен открытым")
+            write_launch_log("Automatic updates are disabled; Companion remains open")
 
     def _on_auto_update_setting_change(self) -> None:
         self._save_settings()
@@ -3933,7 +3908,7 @@ class CompanionApp:
                 self.update_check_status_var.set("Автоустановка включена · будет установлено только проверенное стабильное обновление")
         else:
             self.update_check_status_var.set("Автоустановка обновлений выключена · Companion не будет закрываться для установки")
-            write_launch_log("Автоматическая установка обновлений выключена пользователем")
+            write_launch_log("Automatic update installation disabled by user")
 
     def _remember_tappo_for_update_restart(self) -> None:
         """Persist whether Tappo needs reconnecting after Companion restarts."""
@@ -3941,8 +3916,7 @@ class CompanionApp:
         self._restart_tappo_after_update_pending = was_running
         if was_running:
             write_launch_log(
-                "Wuwa Tappo был открыт перед обновлением; после запуска новой версии "
-                "Companion восстановит его через elevated helper"
+                "Wuwa Tappo was running before the update; the new Companion will restore it via the elevated helper"
             )
 
     def _download_exe_update(self, release: LatestRelease) -> None:
@@ -3951,7 +3925,7 @@ class CompanionApp:
             return
         if not IS_WINDOWS or not release.exe_url or not release.exe_checksum_url:
             self.update_check_status_var.set("В релизе нет проверенной Windows EXE-сборки")
-            write_launch_log(f"Для v{release.version} отсутствует комплект EXE + SHA-256")
+            write_launch_log(f"Release v{release.version} is missing the Windows EXE or SHA-256 asset")
             return
         if self._pending_exe_update is not None and self._pending_exe_update.is_file():
             self._try_install_pending_exe_update()
@@ -3990,7 +3964,7 @@ class CompanionApp:
             return
         self._update_download_busy = False
         self.update_check_status_var.set(f"Не удалось скачать EXE v{release.version}: {message[:110]}")
-        write_launch_log(f"Автозагрузка EXE v{release.version} не удалась: {message}")
+        write_launch_log(f"Failed to download EXE v{release.version}; details are shown in the Companion UI")
 
     def _finish_exe_update_download(self, release: LatestRelease, executable: Path) -> None:
         if self.closing:
@@ -4002,12 +3976,12 @@ class CompanionApp:
             f"Полная сборка v{release.version} скачана · подготовка перезапуска Companion"
         )
         write_launch_log(
-            f"EXE v{release.version} скачан и проверен SHA-256: {executable}"
+            f"Downloaded and SHA-256-verified EXE v{release.version}: {executable}"
         )
         self._try_install_pending_exe_update()
 
     def _try_install_pending_exe_update(self, *, force_manual: bool = False) -> None:
-        """Replace a frozen EXE only after Companion and original Tappo are idle."""
+        """Install the verified EXE after the user-triggered Companion restart."""
         if (
             self.closing
             or self._update_install_started
@@ -4034,39 +4008,29 @@ class CompanionApp:
         source_helper = app_resource_path("scripts/auto_update_exe.ps1")
         if not source_helper.is_file():
             self.update_check_status_var.set("В сборке отсутствует EXE-установщик обновлений")
-            write_launch_log(f"Не найден helper EXE-обновлений: {source_helper}")
+            write_launch_log(f"EXE update helper not found: {source_helper}")
             return
+
         bootstrap_dir = Path(tempfile.mkdtemp(prefix="WuwaTappoCompanion_ExeUpdater_"))
         try:
             helper_path = bootstrap_dir / "auto_update_exe.ps1"
-            shutil.copy2(source_helper, helper_path)
+            write_ascii_powershell_script(source_helper, helper_path)
             ready_path = bootstrap_dir / "updater.ready"
-            status_path = bootstrap_dir / "updater-status.json"
-            backup_root = settings_path().parent / "exe-update-backups"
-            log_path = launch_log_path()
-            named_values = {
+            output_path = bootstrap_dir / "powershell-output.log"
+            values = {
                 "TargetExePath": str(target_exe),
                 "ArchivePath": str(executable),
                 "ParentProcessId": os.getpid(),
                 "ExpectedVersion": release.version,
-                "BackupRoot": str(backup_root),
-                "LogPath": str(log_path),
+                "BackupRoot": str(settings_path().parent / "exe-update-backups"),
+                "LogPath": str(launch_log_path()),
                 "ReadyPath": str(ready_path),
-                "StatusPath": str(status_path),
             }
-            output_path = bootstrap_dir / "powershell-output.log"
-            trace_path = bootstrap_dir / "powershell-trace.log"
-            arguments = build_exe_update_bootstrap_arguments(
-                helper_path, named_values, trace_path, status_path,
-            )
-            # CREATE_NO_WINDOW hides PowerShell without detaching it from the
-            # redirected diagnostic handles. The child remains independent
-            # when the Companion parent exits after readiness is confirmed.
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            arguments = build_exe_update_arguments(helper_path, values)
             self._remember_tappo_for_update_restart()
             self._save_settings()
-            self._update_installer_status_path = status_path
-            self._update_installer_trace_path = trace_path
+
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             with output_path.open("a", encoding="utf-8", errors="replace") as output_stream:
                 installer_process = subprocess.Popen(
                     arguments,
@@ -4077,20 +4041,17 @@ class CompanionApp:
                     close_fds=True,
                     creationflags=creation_flags,
                 )
-            self._update_installer_output_path = output_path
+
             self._update_install_started = True
             self._update_installer_process = installer_process
             self._update_installer_ready_path = ready_path
+            self._update_installer_output_path = output_path
             self._update_installer_started_at = time.monotonic()
             self.update_check_status_var.set(
-                f"Подтверждаю запуск установщика EXE v{release.version} · Companion пока не закрывается"
+                f"Подготовлено обновление EXE v{release.version} · перезапускаю Companion"
             )
             write_launch_log(
-                f"Запущен отдельный PowerShell-установщик EXE v{release.version}; "
-                f"ожидаю предварительной проверки; target={target_exe}; "
-                f"helper={helper_path}; ready={ready_path}; output={output_path}; "
-                f"trace={trace_path}; status={status_path}; powershell={arguments[0]}; "
-                f"mode=EncodedCommand"
+                f"Started EXE update helper for v{release.version}; waiting for ready marker"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4101,7 +4062,7 @@ class CompanionApp:
             self._restart_tappo_after_update_pending = False
             self._save_settings()
             self.update_check_status_var.set(f"Не удалось начать установку EXE: {str(exc)[:110]}")
-            write_launch_log(f"Не удалось запустить EXE-установщик v{release.version}: {exc}")
+            write_launch_log(f"Could not start EXE update helper for v{release.version}: {exc}")
 
     def _download_update_release(self, release: LatestRelease) -> None:
         if self.closing or self._update_download_busy or self._update_install_started:
@@ -4147,7 +4108,7 @@ class CompanionApp:
             return
         self._update_download_busy = False
         self.update_check_status_var.set(f"Не удалось скачать v{release.version}: {message[:110]}")
-        write_launch_log(f"Автозагрузка обновления v{release.version} не удалась: {message}")
+        write_launch_log(f"Failed to download Update ZIP v{release.version}; details are shown in the Companion UI")
 
     def _finish_update_download(self, release: LatestRelease, archive: Path) -> None:
         if self.closing:
@@ -4159,7 +4120,7 @@ class CompanionApp:
             f"Обновление v{release.version} скачано · подготовка перезапуска Companion"
         )
         write_launch_log(
-            f"Update.zip v{release.version} скачан и проверен SHA-256: {archive}"
+            f"Downloaded and SHA-256-verified Update ZIP v{release.version}: {archive}"
         )
         self._try_install_pending_update()
 
@@ -4178,7 +4139,7 @@ class CompanionApp:
             self.update_check_status_var.set(
                 "Автоустановка Update.zip отключена для EXE-сборки · требуется полный EXE-релиз"
             )
-            write_launch_log("Установка Update.zip отменена: frozen/EXE-сборка не поддерживает замену исходных файлов")
+            write_launch_log("Update ZIP installation skipped: frozen EXE builds require a full EXE release")
             return
         if self.running or self.launch_pending or self.external_tappo_restart_pending:
             self.update_check_status_var.set(
@@ -4253,8 +4214,7 @@ class CompanionApp:
                 f"Подтверждаю запуск установщика v{release.version} · Companion пока не закрывается"
             )
             write_launch_log(
-                f"Запущен отдельный PowerShell-установщик v{release.version}; "
-                f"ожидаю подтверждения старта; журнал установщика будет записан сюда: {log_path}"
+                f"Started source update helper for v{release.version}; log={log_path}"
             )
             self.root.after(150, self._poll_update_installer_start)
         except Exception as exc:
@@ -4272,59 +4232,29 @@ class CompanionApp:
             self._restart_tappo_after_update_pending = False
             self._save_settings()
             self.update_check_status_var.set(f"Не удалось начать установку: {str(exc)[:110]}")
-            write_launch_log(f"Не удалось запустить установщик v{release.version}: {exc}")
+            write_launch_log(f"Could not start source update helper for v{release.version}: {exc}")
 
     def _fail_update_installer_start(self, message: str) -> None:
-        """Leave Companion running and preserve PowerShell diagnostics when startup fails."""
+        """Keep Companion open when the EXE helper cannot start."""
         output_path = getattr(self, "_update_installer_output_path", None)
-        trace_path = getattr(self, "_update_installer_trace_path", None)
-        status_path = getattr(self, "_update_installer_status_path", None)
         if output_path is not None:
             try:
                 if output_path.is_file():
                     output = output_path.read_text(encoding="utf-8", errors="replace").strip()
                     if output:
-                        message += "\n\nВывод PowerShell:\n" + output[-3500:]
-                message += "\nФайл stdout PowerShell: " + str(output_path)
-            except OSError as exc:
-                message += "\nНе удалось прочитать stdout PowerShell: " + str(exc)
+                        message += "\n\nPowerShell output:\n" + output[-3500:]
+            except OSError:
+                pass
             self._update_installer_output_path = None
-        if trace_path is not None:
-            try:
-                if trace_path.is_file():
-                    trace = trace_path.read_text(encoding="utf-8", errors="replace").strip()
-                    if trace:
-                        message += "\n\nTrace запуска PowerShell:\n" + trace[-4500:]
-                message += "\nФайл trace PowerShell: " + str(trace_path)
-            except OSError as exc:
-                message += "\nНе удалось прочитать trace PowerShell: " + str(exc)
-            self._update_installer_trace_path = None
-        if status_path is not None:
-            try:
-                if status_path.is_file():
-                    status = json.loads(status_path.read_text(encoding="utf-8-sig"))
-                    message += (
-                        "\n\nСтатус установщика: "
-                        + str(status.get("status", "неизвестен"))
-                        + " · этап: " + str(status.get("stage", "неизвестен"))
-                    )
-                    detail = str(status.get("detail", "")).strip()
-                    if detail:
-                        message += "\n" + detail[-2500:]
-                message += "\nФайл статуса: " + str(status_path)
-            except (OSError, ValueError, TypeError) as exc:
-                message += "\nНе удалось прочитать статус установщика: " + str(exc)
-            self._update_installer_status_path = None
+
         self._update_install_started = False
         self._update_installer_process = None
         self._update_installer_ready_path = None
         self._update_installer_started_at = None
-        self._pending_update_release = None
-        self._pending_update_archive = None
         self._restart_tappo_after_update_pending = False
         self._save_settings()
         self.update_check_status_var.set(message)
-        write_launch_log(message)
+        write_launch_log("EXE update helper did not start; Companion was kept open")
         self.dialogs.showerror(
             "Не удалось запустить установщик обновления",
             message + "\n\nЖурнал: " + str(launch_log_path()),
@@ -4332,7 +4262,7 @@ class CompanionApp:
         )
 
     def _poll_update_installer_start(self) -> None:
-        """Keep Companion open until the detached installer passes its preflight."""
+        """Close Companion only after the simple PowerShell helper is ready."""
         if self.closing:
             return
         process = self._update_installer_process
@@ -4344,13 +4274,16 @@ class CompanionApp:
         exit_code = process.poll()
         if exit_code is not None:
             self._fail_update_installer_start(
-                f"Установщик обновления завершился до подтверждения запуска (код {exit_code}). Companion оставлен открытым."
+                f"Установщик завершился до подготовки обновления (код {exit_code}). Companion оставлен открытым."
             )
             return
 
         if ready_path.is_file():
-            # Give preflight a short second window to catch early script errors.
-            self.root.after(500, self._confirm_update_installer_ready, process)
+            write_launch_log("EXE update helper is ready; closing Companion for file replacement")
+            self._update_installer_process = None
+            self._update_installer_ready_path = None
+            self._update_installer_started_at = None
+            self.root.after(250, self.close)
             return
 
         if time.monotonic() - started_at >= 15.0:
@@ -4360,36 +4293,18 @@ class CompanionApp:
             except Exception:
                 pass
             self._fail_update_installer_start(
-                "PowerShell-установщик не подтвердил запуск за 15 секунд. Companion не закрыт, файлы не должны изменяться."
+                "Установщик не подготовился за 15 секунд. Companion оставлен открытым, EXE не заменён."
             )
             return
 
         self.root.after(150, self._poll_update_installer_start)
-
-    def _confirm_update_installer_ready(self, process: subprocess.Popen) -> None:
-        """Recheck the updater process after the readiness marker before closing the UI."""
-        if self.closing or process is not self._update_installer_process:
-            return
-        exit_code = process.poll()
-        if exit_code is not None:
-            self._fail_update_installer_start(
-                f"Установщик обновления завершился во время проверки готовности (код {exit_code}). Companion оставлен открытым."
-            )
-            return
-        write_launch_log(
-            "PowerShell-установщик прошёл предварительную проверку; закрываю Companion для безопасной замены файлов"
-        )
-        self._update_installer_process = None
-        self._update_installer_ready_path = None
-        self._update_installer_started_at = None
-        self.root.after(300, self.close)
 
     def _show_update_offer(self, release: LatestRelease) -> None:
         """Offer the GitHub release page when automatic installation is disabled."""
         if self.closing:
             return
         write_launch_log(
-            f"Найдена новая версия Companion: {release.version} (установлена {VERSION})"
+            f"New Companion release found: v{release.version} (installed v{VERSION})"
         )
         accepted = self.dialogs.askyesno(
             "Доступно обновление Wuwa Tappo Companion",
