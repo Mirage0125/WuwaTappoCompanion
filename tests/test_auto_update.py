@@ -276,6 +276,8 @@ class AutomaticUpdateTests(unittest.TestCase):
         values = {
             "TargetExePath": r"C:\Users\Test\Downloads\Companion.exe",
             "ArchivePath": r"C:\Users\Test\AppData\updates\new.exe",
+            "ExpectedSha256": "a" * 64,
+            "ExpectedSize": 14000000,
             "ParentProcessId": 4321,
             "ExpectedVersion": "1.7.16",
             "BackupRoot": r"C:\Users\Test\AppData\backups",
@@ -287,8 +289,16 @@ class AutomaticUpdateTests(unittest.TestCase):
         )
         self.assertIn("-File", args)
         self.assertNotIn("-EncodedCommand", args)
+        self.assertEqual(args[args.index("-ExpectedSha256") + 1], "a" * 64)
+        self.assertEqual(args[args.index("-ExpectedSize") + 1], "14000000")
         self.assertEqual(args[args.index("-ParentProcessId") + 1], "4321")
         self.assertEqual(args[args.index("-ExpectedVersion") + 1], "1.7.16")
+
+    def test_sha256_file_reads_the_complete_downloaded_executable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "update.exe"
+            target.write_bytes(b"MZ" + (b"companion" * 4096))
+            self.assertEqual(app.sha256_file(target), hashlib.sha256(target.read_bytes()).hexdigest())
 
     def test_exe_updater_script_is_ascii_and_copied_without_encoding_ambiguity(self):
         root = Path(__file__).resolve().parents[1]
@@ -314,7 +324,7 @@ class AutomaticUpdateTests(unittest.TestCase):
             root = Path(folder)
             helper = root / "probe-helper.ps1"
             helper.write_text(
-                "param([string]$TargetExePath, [string]$ArchivePath, [int]$ParentProcessId, "
+                "param([string]$TargetExePath, [string]$ArchivePath, [string]$ExpectedSha256, [long]$ExpectedSize, [int]$ParentProcessId, "
                 "[string]$ExpectedVersion, [string]$BackupRoot, [string]$LogPath, [string]$ReadyPath)\n"
                 "Set-Content -LiteralPath $ReadyPath -Value 'ready'\n"
                 "Write-Output 'HELPER_REACHED'\n",
@@ -324,6 +334,8 @@ class AutomaticUpdateTests(unittest.TestCase):
             values = {
                 "TargetExePath": str(root / "Companion.exe"),
                 "ArchivePath": str(root / "new.exe"),
+                "ExpectedSha256": "a" * 64,
+                "ExpectedSize": 14000000,
                 "ParentProcessId": 4321,
                 "ExpectedVersion": "1.7.16",
                 "BackupRoot": str(root / "backups"),
@@ -365,7 +377,15 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertIn("Previous EXE restored from backup", source)
         self.assertTrue(all(ord(character) < 128 for character in source))
         self.assertIn("Get-Process -Id $ParentProcessId", source)
-        self.assertIn("Copy-Item -LiteralPath $ArchivePath -Destination $TargetExePath -Force", source)
+        self.assertIn("TCL_LIBRARY", source)
+        self.assertIn("TK_LIBRARY", source)
+        self.assertIn("TCLLIBPATH", source)
+        self.assertIn("$incomingPath", source)
+        self.assertIn("Assert-ExecutableFile", source)
+        self.assertIn("MainWindowTitle -like 'Wuwa Tappo Companion v*'", source)
+        self.assertIn("ExpectedSha256", source)
+        self.assertIn("ExpectedSize", source)
+        self.assertNotIn("Copy-Item -LiteralPath $ArchivePath -Destination $TargetExePath -Force", source)
         self.assertNotIn("Get-CimInstance", source)
         self.assertIn("[System.IO.File]::WriteAllText($ReadyPath, 'ready'", source)
         self.assertNotIn("Write-UpdateStatus", source)
