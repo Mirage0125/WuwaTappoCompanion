@@ -197,13 +197,23 @@ catch {
                 Remove-Item -LiteralPath $TargetExePath -Force
             }
 
+            $restored = $false
             if (Test-Path -LiteralPath $rollbackPath -PathType Leaf) {
-                Move-Item -LiteralPath $rollbackPath -Destination $TargetExePath
+                try {
+                    Move-Item -LiteralPath $rollbackPath -Destination $TargetExePath
+                    $restored = $true
+                }
+                catch {
+                    Write-UpdateLog ("Could not move rollback file; trying verified backup: " + $_.Exception.Message)
+                }
             }
-            elseif ($backupPath -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+
+            if (-not $restored -and $backupPath -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
                 Copy-Item -LiteralPath $backupPath -Destination $TargetExePath -Force
+                $restored = $true
             }
-            else {
+
+            if (-not $restored) {
                 throw 'No verified previous EXE is available for rollback.'
             }
 
