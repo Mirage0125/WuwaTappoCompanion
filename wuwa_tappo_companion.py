@@ -9,6 +9,7 @@ calls game APIs or reads credentials.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import ctypes
 import shutil
@@ -379,11 +380,20 @@ def write_ascii_powershell_script(source_path: Path, destination_path: Path) -> 
     return destination
 
 
+def sha256_file(path: Path) -> str:
+    """Return a streaming SHA-256 digest for a downloaded update file."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def build_exe_update_arguments(script_path: Path, values: dict[str, str | int]) -> list[str]:
     """Build a direct -File command for the small EXE replacement helper."""
     required = (
-        "TargetExePath", "ArchivePath", "ParentProcessId",
-        "ExpectedVersion", "BackupRoot", "LogPath", "ReadyPath",
+        "TargetExePath", "ArchivePath", "ExpectedSha256", "ExpectedSize",
+        "ParentProcessId", "ExpectedVersion", "BackupRoot", "LogPath", "ReadyPath",
     )
     missing = [name for name in required if name not in values]
     if missing:
@@ -4306,6 +4316,11 @@ class CompanionApp:
             values = {
                 "TargetExePath": str(target_exe),
                 "ArchivePath": str(executable),
+                # download_exe_update() has already matched the published SHA-256.
+                # Pass that verified file identity so the staged copy can be checked
+                # again immediately before replacing the installed EXE.
+                "ExpectedSha256": sha256_file(executable),
+                "ExpectedSize": executable.stat().st_size,
                 "ParentProcessId": os.getpid(),
                 "ExpectedVersion": release.version,
                 "BackupRoot": str(settings_path().parent / "exe-update-backups"),
