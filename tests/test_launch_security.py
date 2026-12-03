@@ -218,7 +218,8 @@ class TappoUpdateResumeTests(unittest.TestCase):
         self.assertFalse(app.auto_farm_start_pending)
         self.assertTrue(app._restart_tappo_after_update_pending)
         app._save_settings.assert_not_called()
-        log.assert_called_once()
+        self.assertEqual(log.call_count, 2)
+        self.assertIn("Не удалось подтвердить запуск Tappo", log.call_args_list[-1].args[0])
 
     def test_resume_does_not_guess_when_running_tappo_pid_is_unavailable(self):
         app = self.make_app(auto_farm=True)
