@@ -11,6 +11,23 @@ $ErrorActionPreference = 'Stop'
 $backupPath = $null
 $replacementStarted = $false
 
+function Start-Companion {
+    # The updater is a child of the previous onefile EXE and inherits its
+    # private PyInstaller environment. Mark this launch as a fresh instance.
+    $previousResetValue = [Environment]::GetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', 'Process')
+    try {
+        $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+        return Start-Process -FilePath $TargetExePath -WorkingDirectory (Split-Path -Parent $TargetExePath) -PassThru
+    }
+    finally {
+        if ($null -eq $previousResetValue) {
+            Remove-Item Env:\PYINSTALLER_RESET_ENVIRONMENT -ErrorAction SilentlyContinue
+        } else {
+            $env:PYINSTALLER_RESET_ENVIRONMENT = $previousResetValue
+        }
+    }
+}
+
 function Write-UpdateLog([string]$Message) {
     try {
         $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Message"
@@ -32,7 +49,7 @@ try {
     $replacementStarted = $true
     Copy-Item -LiteralPath $ArchivePath -Destination $TargetExePath -Force
 
-    $newProcess = Start-Process -FilePath $TargetExePath -WorkingDirectory (Split-Path -Parent $TargetExePath) -PassThru
+    $newProcess = Start-Companion
     Start-Sleep -Seconds 8
     $newProcess.Refresh()
     if ($newProcess.HasExited) {
@@ -58,7 +75,7 @@ catch {
 
     if (-not (Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue)) {
         try {
-            Start-Process -FilePath $TargetExePath -WorkingDirectory (Split-Path -Parent $TargetExePath) | Out-Null
+            Start-Companion | Out-Null
             Write-UpdateLog 'Companion restarted after update failure'
         } catch {
             try { Write-UpdateLog ("Could not restart Companion: " + $_.Exception.Message) } catch { }
