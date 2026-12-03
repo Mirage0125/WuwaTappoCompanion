@@ -366,6 +366,29 @@ class AutomaticUpdateTests(unittest.TestCase):
         self.assertNotIn("Wuwa Tappo всё ещё запущен", source)
         self.assertIn("$restartProcess = Start-Companion", source)
 
+    @unittest.skipUnless(app.IS_WINDOWS, "Requires Windows PowerShell")
+    def test_exe_updater_script_parses_with_windows_powershell(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "scripts" / "auto_update_exe.ps1"
+        escaped_path = str(source).replace("'", "''")
+        command = (
+            "$tokens = $null; $parseErrors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped_path}', [ref]$tokens, [ref]$parseErrors); "
+            "if ($parseErrors.Count -gt 0) { "
+            "$parseErrors | ForEach-Object { Write-Error $_.Message }; exit 1 "
+            "}"
+        )
+        result = app.subprocess.run(
+            [
+                app.powershell_executable(), "-NoLogo", "-NoProfile",
+                "-NonInteractive", "-Command", command,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_exe_updater_restarts_new_build_and_restores_old_build_on_failure(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update_exe.ps1").read_text(encoding="utf-8-sig")
