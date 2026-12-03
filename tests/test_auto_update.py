@@ -357,7 +357,11 @@ class AutomaticUpdateTests(unittest.TestCase):
     def test_exe_updater_restarts_new_build_and_restores_old_build_on_failure(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "scripts" / "auto_update_exe.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("$newProcess = Start-Process -FilePath $TargetExePath", source)
+        self.assertIn("$newProcess = Start-Companion", source)
+        self.assertIn("function Start-Companion", source)
+        self.assertIn("$env:PYINSTALLER_RESET_ENVIRONMENT = '1'", source)
+        self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", source)
+        self.assertIn("Start-Companion | Out-Null", source)
         self.assertIn("Previous EXE restored from backup", source)
         self.assertTrue(all(ord(character) < 128 for character in source))
         self.assertIn("Get-Process -Id $ParentProcessId", source)
