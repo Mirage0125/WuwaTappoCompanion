@@ -73,7 +73,7 @@ function Start-Companion {
     $previousResetValue = [Environment]::GetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', 'Process')
 
     try {
-        [Environment]::SetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', '1', 'Process')
+        $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
         foreach ($name in $environmentNames) {
             [Environment]::SetEnvironmentVariable($name, $null, 'Process')
         }
