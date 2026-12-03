@@ -2848,45 +2848,6 @@ class CompanionApp:
         scale = self.ui_scale
         self._section_heading(page, "Главная", "Обзор состояния и статистики")
 
-        clicks_panel = self._panel(page, padx=15, pady=12)
-        clicks_panel.pack(fill="x", pady=(0, int(12 * scale)))
-        row = tk.Frame(clicks_panel, bg=p["panel"])
-        row.pack(fill="x")
-        left = self._value_card(row, "Клики", self.clicks_var)
-        right = self._value_card(row, "Никнейм", self.profile_var, large=False)
-        self._bind_responsive_card_row(row, (left, right), base_threshold=720)
-        updated_label = self._smart_label(clicks_panel, textvariable=self.updated_var, bg=p["panel"], fg=p["muted"],
-                 font=self._ui_font(9))
-        updated_label.pack(anchor="w", pady=(8, 0))
-        self._bind_responsive_wrap(updated_label, max_width=690)
-
-        live = self._panel(page, padx=15, pady=13)
-        live.pack(fill="x", pady=(0, int(12 * scale)))
-        self._smart_label(live, text="Баланс и сундуки", bg=p["panel"], fg=p["text"],
-                 font=self._ui_font(20)).pack(anchor="w", pady=(0, 8))
-        first = tk.Frame(live, bg=p["panel"])
-        first.pack(fill="x")
-        first_cards = (
-            self._value_card(first, "Баланс", self.balance_var),
-            self._value_card(first, "Клики в Tappo", self.live_clicks_var),
-        )
-        self._bind_responsive_card_row(first, first_cards, base_threshold=720)
-        synced_label = self._smart_label(live, textvariable=self.synced_clicks_var, bg=p["panel"], fg=p["muted"],
-                                font=self._ui_font(9))
-        synced_label.pack(anchor="w", pady=(6, 9))
-        self._bind_responsive_wrap(synced_label, max_width=690)
-        second = tk.Frame(live, bg=p["panel"])
-        second.pack(fill="x")
-        second_cards = (
-            self._value_card(second, "Верхний сундук", self.upper_chest_var, large=False),
-            self._value_card(second, "Нижний сундук", self.lower_chest_var, large=False),
-        )
-        self._bind_responsive_card_row(second, second_cards, base_threshold=720)
-        cdp_updated_label = self._smart_label(live, textvariable=self.cdp_updated_var, bg=p["panel"], fg=p["muted"],
-                                     font=self._ui_font(9))
-        cdp_updated_label.pack(anchor="w", pady=(8, 0))
-        self._bind_responsive_wrap(cdp_updated_label, max_width=690)
-
         launch = self._panel(page, padx=15, pady=13)
         launch.pack(fill="x", pady=(0, int(14 * scale)))
         self._smart_label(launch, text="Подключение к оригинальному Tappo", bg=p["panel"], fg=p["text"],
@@ -2927,6 +2888,45 @@ class CompanionApp:
             font=self._ui_font(9, "bold"), wraplength=690, justify="left", anchor="w")
         cdp_status_label.pack(anchor="w", fill="x", pady=(8, 0))
         self._bind_responsive_wrap(cdp_status_label, max_width=690)
+        live = self._panel(page, padx=15, pady=13)
+        live.pack(fill="x", pady=(0, int(12 * scale)))
+        self._smart_label(live, text="Баланс и сундуки", bg=p["panel"], fg=p["text"],
+                 font=self._ui_font(20)).pack(anchor="w", pady=(0, 8))
+        first = tk.Frame(live, bg=p["panel"])
+        first.pack(fill="x")
+        first_cards = (
+            self._value_card(first, "Баланс", self.balance_var),
+            self._value_card(first, "Клики в Tappo", self.live_clicks_var),
+        )
+        self._bind_responsive_card_row(first, first_cards, base_threshold=720)
+        synced_label = self._smart_label(live, textvariable=self.synced_clicks_var, bg=p["panel"], fg=p["muted"],
+                                font=self._ui_font(9))
+        synced_label.pack(anchor="w", pady=(6, 9))
+        self._bind_responsive_wrap(synced_label, max_width=690)
+        second = tk.Frame(live, bg=p["panel"])
+        second.pack(fill="x")
+        second_cards = (
+            self._value_card(second, "Верхний сундук", self.upper_chest_var, large=False),
+            self._value_card(second, "Нижний сундук", self.lower_chest_var, large=False),
+        )
+        self._bind_responsive_card_row(second, second_cards, base_threshold=720)
+        cdp_updated_label = self._smart_label(live, textvariable=self.cdp_updated_var, bg=p["panel"], fg=p["muted"],
+                                     font=self._ui_font(9))
+        cdp_updated_label.pack(anchor="w", pady=(8, 0))
+        self._bind_responsive_wrap(cdp_updated_label, max_width=690)
+
+        clicks_panel = self._panel(page, padx=15, pady=12)
+        clicks_panel.pack(fill="x", pady=(0, int(12 * scale)))
+        row = tk.Frame(clicks_panel, bg=p["panel"])
+        row.pack(fill="x")
+        left = self._value_card(row, "Клики", self.clicks_var)
+        right = self._value_card(row, "Никнейм", self.profile_var, large=False)
+        self._bind_responsive_card_row(row, (left, right), base_threshold=720)
+        updated_label = self._smart_label(clicks_panel, textvariable=self.updated_var, bg=p["panel"], fg=p["muted"],
+                 font=self._ui_font(9))
+        updated_label.pack(anchor="w", pady=(8, 0))
+        self._bind_responsive_wrap(updated_label, max_width=690)
+
 
     def _build_auto_page(self, page: tk.Frame) -> None:
         p = self.palette
