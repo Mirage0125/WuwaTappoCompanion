@@ -5159,7 +5159,11 @@ class CompanionApp:
             write_launch_log("Tappo был открыт до обновления, но уже закрылся; запускаю заново")
             self.launch_tappo()
 
-        if self.launch_pending:
+        # launch_pending is only a short-lived reentrancy guard: the elevated
+        # helper dispatch clears it before launch_tappo() returns. A populated
+        # launch_cdp_port means the helper was accepted and Companion is now
+        # monitoring the Tappo process/CDP connection.
+        if self.launch_cdp_port is not None:
             self._restart_tappo_after_update_pending = False
             self._save_settings()
         else:
