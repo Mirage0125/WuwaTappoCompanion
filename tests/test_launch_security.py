@@ -172,6 +172,7 @@ class TappoUpdateResumeTests(unittest.TestCase):
             auto_farm_on_start_var=self.FakeVar(auto_farm),
             auto_farm_start_pending=False,
             launch_pending=False,
+            launch_cdp_port=None,
             cdp_status_var=self.FakeVar(""),
             _save_settings=mock.Mock(),
             launch_tappo=mock.Mock(),
@@ -179,7 +180,9 @@ class TappoUpdateResumeTests(unittest.TestCase):
             root=object(),
         )
         def launch(**kwargs):
-            app.launch_pending = True
+            # The real launcher clears this guard after the helper is accepted.
+            app.launch_pending = False
+            app.launch_cdp_port = 54532
         app.launch_tappo.side_effect = launch
         return app
 
@@ -204,6 +207,18 @@ class TappoUpdateResumeTests(unittest.TestCase):
         self.assertFalse(app.auto_farm_start_pending)
         self.assertFalse(app._restart_tappo_after_update_pending)
         app._save_settings.assert_called_once_with()
+
+    def test_resume_keeps_recovery_flag_when_helper_dispatch_fails(self):
+        app = self.make_app(auto_farm=True)
+        app.launch_tappo.side_effect = None
+        with mock.patch.object(companion, "get_tappo_process_ids", return_value=[]):
+            with mock.patch.object(companion, "is_tappo_running", return_value=False):
+                with mock.patch.object(companion, "write_launch_log") as log:
+                    companion.CompanionApp._resume_tappo_after_update(app)
+        self.assertFalse(app.auto_farm_start_pending)
+        self.assertTrue(app._restart_tappo_after_update_pending)
+        app._save_settings.assert_not_called()
+        log.assert_called_once()
 
     def test_resume_does_not_guess_when_running_tappo_pid_is_unavailable(self):
         app = self.make_app(auto_farm=True)
